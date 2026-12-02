@@ -186,9 +186,9 @@ export const ShopOrderCardHeader: React.FC<{
             type="checkbox"
             checked={selected}
             onClick={(e) => e.stopPropagation()}
-            onChange={(e) => onToggleSelect(order.id, e as unknown as React.MouseEvent)}
+            onChange={(e) => onToggleSelect(order.id, e.nativeEvent as unknown as React.MouseEvent)}
             style={{ cursor: "pointer", margin: 0 }}
-            title={`Select order for batch actions (or ${modKey()}-click card)`}
+            title={`Select order for batch actions (or ${modKey()}-click the card; Shift-click for a range)`}
           />
         )}
         <div

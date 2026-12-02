@@ -2790,7 +2790,7 @@ fn start_dev_http_server(_state: Arc<AppState>) {}
 
 /// Native print of the calling window. `window.print()` does nothing in the macOS
 /// WKWebView, so the UI calls this instead; the page's `@media print` CSS decides what
-/// prints (the kitting cards only).
+/// prints (the kitting cards or the Insights report).
 #[tauri::command]
 async fn print_current_window(webview_window: tauri::WebviewWindow) -> Result<(), String> {
     // Windows (WebView2) and Linux (WebKitGTK) support window.print(); macOS needs the
@@ -3197,6 +3197,12 @@ pub fn run() {
                         let _ = tx.send(rest.to_string());
                     }
                 }
+                return;
+            }
+            if event.id().0 == feedback::PRINT_KITTING_ID {
+                // The window listens for this and opens its Print Kitting Cards checklist.
+                use tauri::Emitter;
+                let _ = app.emit("fp-menu", "print-kitting-cards");
                 return;
             }
             if let Some(kind) = feedback::issue_kind_from_menu_id(&event.id().0) {

@@ -3,6 +3,7 @@ import { loadShopSettings, setShopSettings, useShopSettings } from "./settingsSt
 import { SetupWizard, needsSetup } from "./components/SetupWizard";
 import { AppLockStatus, LockScreen, effectiveLockMethod, fetchLockStatus } from "./components/AppLock";
 import React, { Suspense, useCallback, useEffect, useMemo, useState } from "react";
+import { isTauri } from "@tauri-apps/api/core";
 import { invoke, setKnownSnapshot } from "./tauriInvoke";
 import { assignPartStems, buildEditorJson, loadProductEditorDraft, meshToStlBase64 } from "./productEditorSource";
 import { UpdateBanner } from "./updater";
@@ -42,6 +43,7 @@ import {
 import { saveOrderLineThumb, useOrderThumbAutoRender } from "./orderLineThumbs";
 import { clearOrderModelCache } from "./components/orderModelCache";
 import { KittingCardModal, OrderModals, UnitStatePopover } from "./views/ModalsAndDock";
+import { KittingPickerModal } from "./views/modals/KittingPickerModal";
 import { PeopleView, SettingsModal } from "./components/SettingsAndPeopleViews";
 import { InsightsView } from "./views/insights/InsightsView";
 import { ConfirmHost, askConfirm, useBannerBus } from "./uiFeedback";
@@ -100,6 +102,8 @@ export default function App() {
   const [showSettingsModal, setShowSettingsModal] = useState<boolean>(false);
   const [showFilamentLibrarySheet, setShowFilamentLibrarySheet] = useState<boolean>(false);
   const [kittingCardOrders, setKittingCardOrders] = useState<Order[]>([]);
+  /** The "Print Kitting Cards" checklist (several orders at once), with these order ids ticked. */
+  const [kittingPickIds, setKittingPickIds] = useState<string[] | null>(null);
   const [bannerMessage, setBannerMessage] = useState<string | null>(null);
 
   const [pendingBulkOrder, setPendingBulkOrder] = useState<{
@@ -523,6 +527,28 @@ export default function App() {
     });
   }, [snapshot.printers, allUnits]);
 
+  // File › Print Kitting Cards… (the native menu): go to Orders and open the checklist.
+  useEffect(() => {
+    if (!isTauri()) return;
+    let off: (() => void) | undefined;
+    let gone = false;
+    void import("@tauri-apps/api/event").then(({ listen }) =>
+      listen<string>("fp-menu", (e) => {
+        if (e.payload === "print-kitting-cards") {
+          setActiveTab("orders");
+          setKittingPickIds([]);
+        }
+      }).then((un) => {
+        if (gone) un();
+        else off = un;
+      })
+    );
+    return () => {
+      gone = true;
+      off?.();
+    };
+  }, []);
+
   const activeOrders = useMemo(() => {
     return snapshot.orders.filter((o) => {
       if (o.overall_state === "Shipped" || o.overall_state === "Cancelled")
@@ -809,6 +835,7 @@ export default function App() {
             onSnapshotUpdated={setSnapshot}
             onOpenNewOrderModal={() => setShowNewOrderModal(true)}
             onPrintKittingCards={(ords: Order[]) => setKittingCardOrders(ords)}
+            onChooseKittingOrders={(ids) => setKittingPickIds(ids)}
           />
         )}
 
@@ -967,6 +994,17 @@ export default function App() {
         onSnapshotUpdated={setSnapshot}
         onEditOrder={(o) => setEditOrderId(o.id)}
       />
+      {kittingPickIds && (
+        <KittingPickerModal
+          orders={openOrders}
+          initialIds={kittingPickIds}
+          onClose={() => setKittingPickIds(null)}
+          onPreview={(ords) => {
+            setKittingPickIds(null);
+            setKittingCardOrders(ords);
+          }}
+        />
+      )}
       {kittingCardOrders.length > 0 && (
         <KittingCardModal
           orders={kittingCardOrders}
