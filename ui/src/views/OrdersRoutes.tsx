@@ -25,6 +25,7 @@ export const AllOrdersView: React.FC<{
   onOpenFilamentLibrary?: () => void;
   onOpenSettings?: () => void;
   onPrintKittingCards?: (orders: Order[]) => void;
+  onChooseKittingOrders?: (ids: string[]) => void;
 }> = ({
   activeOrders,
   productById,
@@ -38,6 +39,7 @@ export const AllOrdersView: React.FC<{
   onSnapshotUpdated,
   onOpenNewOrderModal,
   onPrintKittingCards,
+  onChooseKittingOrders,
 }) => {
   const products = React.useMemo(
     () => (productById ? Array.from(productById.values()) : []),
@@ -57,6 +59,7 @@ export const AllOrdersView: React.FC<{
       onSnapshotUpdated={onSnapshotUpdated}
       onFlashBanner={onFlashBanner}
       onPrintKittingCards={onPrintKittingCards}
+      onChooseKittingOrders={onChooseKittingOrders}
     />
   );
 };

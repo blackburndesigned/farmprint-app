@@ -28,6 +28,8 @@ export const ShopOrderCard: React.FC<{
   compositeSide?: number;
   partColumns?: number;
   selected?: boolean;
+  /** How many orders are ticked on the board (the right-click menu offers to print them all). */
+  selectedCount?: number;
   onToggleSelect?: (orderId: string, e: React.MouseEvent) => void;
   andonAgeBadge?: { label: string; isLate?: boolean; isStuck?: boolean };
   onOpenOrder: (orderId: string) => void;
@@ -49,6 +51,7 @@ export const ShopOrderCard: React.FC<{
   compositeSide = 256,
   partColumns = 3,
   selected = false,
+  selectedCount = 0,
   onToggleSelect,
   andonAgeBadge,
   onOpenOrder,
@@ -118,7 +121,7 @@ export const ShopOrderCard: React.FC<{
   return (
     <div
       onClick={(e) => {
-        if (e.metaKey || e.ctrlKey) {
+        if (e.metaKey || e.ctrlKey || e.shiftKey) {
           onToggleSelect?.(order.id, e);
           return;
         }
@@ -133,7 +136,10 @@ export const ShopOrderCard: React.FC<{
             { id: "details", label: "Open Order Details" },
             { id: "stage", label: "Stage & Print Queued Parts" },
             { id: "processed", label: "Mark Processed…" },
-            { id: "kitting", label: "Print Kitting Card" },
+            {
+              id: "kitting",
+              label: selected && selectedCount > 1 ? `Print Kitting Cards for ${selectedCount} Selected Orders` : "Print Kitting Card",
+            },
             { id: "hold", label: order.is_on_hold ? "Resume Order" : "Put On Hold" },
             { separator: true },
             { id: "delete", label: "Delete Order…" },

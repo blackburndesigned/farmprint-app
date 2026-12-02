@@ -3,6 +3,12 @@ import React from "react";
 import { niceMax } from "./insightsRange";
 
 export const INS_COLORS = ["#0a84ff", "#30d158", "#ff9f0a", "#bf5af2", "#ff453a", "#64d2ff", "#ffd60a", "#ac8e68"];
+/** Deeper versions of the same eight hues: they hold their contrast on white paper, and stay
+ *  apart when printed in grayscale (the bright set's yellow and cyan fade out). */
+export const PRINT_COLORS = ["#0060c8", "#1a7f37", "#b45f00", "#8a3fc0", "#c4231a", "#0e7490", "#8a6d00", "#7c5f3b"];
+
+/** The palette the charts below use when a chart isn't given a color. The print sheet swaps it. */
+export const InsColorsContext = React.createContext<readonly string[]>(INS_COLORS);
 
 export interface ColumnPoint {
   key: string;
@@ -18,7 +24,9 @@ export const ColumnChart: React.FC<{
   format: (v: number) => string;
   onBarClick?: (p: ColumnPoint) => void;
   ariaLabel: string;
-}> = ({ points, color = INS_COLORS[0], format, onBarClick, ariaLabel }) => {
+}> = ({ points, color: colorProp, format, onBarClick, ariaLabel }) => {
+  const palette = React.useContext(InsColorsContext);
+  const color = colorProp ?? palette[0];
   const W = 600;
   const H = 180;
   const left = 46;
@@ -77,8 +85,10 @@ export const BarList: React.FC<{ rows: BarRow[]; max?: number; onClick?: (r: Bar
   rows,
   max,
   onClick,
-  color = INS_COLORS[0],
+  color: colorProp,
 }) => {
+  const palette = React.useContext(InsColorsContext);
+  const color = colorProp ?? palette[0];
   const top = max ?? Math.max(0, ...rows.map((r) => r.value));
   return (
     <div className="fp-ins-bars">
@@ -105,26 +115,29 @@ export const PairBars: React.FC<{
   aLabel: string;
   bLabel: string;
   onClick?: (key: string) => void;
-}> = ({ rows, aLabel, bLabel, onClick }) => (
+}> = ({ rows, aLabel, bLabel, onClick }) => {
+  const palette = React.useContext(InsColorsContext);
+  return (
   <div className="fp-ins-bars">
     <div className="fp-ins-legend">
-      <span><i style={{ background: INS_COLORS[0] }} />{aLabel}</span>
-      <span><i style={{ background: INS_COLORS[2] }} />{bLabel}</span>
+      <span><i style={{ background: palette[0] }} />{aLabel}</span>
+      <span><i style={{ background: palette[2] }} />{bLabel}</span>
     </div>
     {rows.map((r) => (
       <button key={r.key} type="button" className="fp-ins-bar" onClick={() => onClick?.(r.key)} title={`${r.label}: ${aLabel} ${r.aText}, ${bLabel} ${r.bText}`}>
         <span className="fp-ins-bar-label">{r.label}</span>
         <svg viewBox="0 0 100 14" preserveAspectRatio="none" style={{ width: "100%", height: 14 }} aria-hidden>
           <rect className="fp-ins-track" x={0} y={0} width={100} height={6} rx={2} />
-          <rect x={0} y={0} width={Math.min(100, r.a * 100)} height={6} rx={2} fill={INS_COLORS[0]} />
+          <rect x={0} y={0} width={Math.min(100, r.a * 100)} height={6} rx={2} fill={palette[0]} />
           <rect className="fp-ins-track" x={0} y={8} width={100} height={6} rx={2} />
-          <rect x={0} y={8} width={Math.min(100, r.b * 100)} height={6} rx={2} fill={INS_COLORS[2]} />
+          <rect x={0} y={8} width={Math.min(100, r.b * 100)} height={6} rx={2} fill={palette[2]} />
         </svg>
         <span className="fp-ins-bar-value">{r.aText} / {r.bText}</span>
       </button>
     ))}
   </div>
-);
+  );
+};
 
 /** One bar split into parts (e.g. waiting / printing / after printing). */
 export const StackBar: React.FC<{ parts: Array<{ label: string; value: number; text: string; color: string }>; onClick?: () => void }> = ({

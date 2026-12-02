@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useMemo, useRef, useState } from "react";
 import { usePersistentState } from "../../usePersistentState";
 import { actorDevice } from "../../deviceLabel";
 import { ImportNotesBanner, importNoteCount, recordImportNotes, useImportNotes } from "../../storeImportNotes";
@@ -33,6 +33,8 @@ export const AllOrdersBoardView: React.FC<{
   onSnapshotUpdated?: (s: ShopSnapshot) => void;
   onFlashBanner?: (msg: string) => void;
   onPrintKittingCards?: (orders: Order[]) => void;
+  /** Opens the "Print Kitting Cards" checklist with these orders ticked. */
+  onChooseKittingOrders?: (ids: string[]) => void;
 }> = ({
   activeOrders,
   products = [],
@@ -46,6 +48,7 @@ export const AllOrdersBoardView: React.FC<{
   onSnapshotUpdated,
   onFlashBanner,
   onPrintKittingCards,
+  onChooseKittingOrders,
 }) => {
   const [boardDensity, setBoardDensity] = usePersistentState(
     "orders.boardDensity",
@@ -192,10 +195,21 @@ export const AllOrdersBoardView: React.FC<{
     [activeOrders]
   );
 
-  const toggleSelectOrder = (orderId: string) => {
+  // Shift-click ticks (or unticks) the whole run of cards between the last one clicked and this one.
+  const selectAnchor = useRef<string | null>(null);
+  const toggleSelectOrder = (orderId: string, shift = false) => {
+    const from = selectAnchor.current ? filteredOrders.findIndex((o) => o.id === selectAnchor.current) : -1;
+    const to = filteredOrders.findIndex((o) => o.id === orderId);
+    selectAnchor.current = orderId;
     setSelectedOrderIds((prev) => {
       const next = new Set(prev);
-      if (next.has(orderId)) next.delete(orderId);
+      if (shift && from >= 0 && to >= 0) {
+        const on = !prev.has(orderId);
+        for (const o of filteredOrders.slice(Math.min(from, to), Math.max(from, to) + 1)) {
+          if (on) next.add(o.id);
+          else next.delete(o.id);
+        }
+      } else if (next.has(orderId)) next.delete(orderId);
       else next.add(orderId);
       return next;
     });
@@ -215,7 +229,9 @@ export const AllOrdersBoardView: React.FC<{
       return;
     }
     if (action === "kitting") {
-      onPrintKittingCards?.([order]);
+      // Right-clicking one of several ticked orders prints all the ticked ones.
+      const ticked = activeOrders.filter((o) => selectedOrderIds.has(o.id));
+      onPrintKittingCards?.(selectedOrderIds.has(order.id) && ticked.length > 1 ? ticked : [order]);
       return;
     }
     if (action === "hold") {
@@ -400,7 +416,15 @@ export const AllOrdersBoardView: React.FC<{
                 }}
               >
                 <Icon icon={Tag} />
-                Print Cards ({selectedOrderIds.size})
+                Print Kitting Cards ({selectedOrderIds.size})
+              </button>
+              <button
+                type="button"
+                className="fp-btn fp-btn-sm"
+                onClick={() => setSelectedOrderIds(new Set(filteredOrders.map((o) => o.id)))}
+                title="Tick every order shown"
+              >
+                Select All Shown
               </button>
               <button
                 type="button"
@@ -415,6 +439,17 @@ export const AllOrdersBoardView: React.FC<{
               <span style={{ fontSize: 12, color: "rgba(235,235,245,0.6)" }}>
                 {filteredOrders.length} of {activeOrders.length}
               </span>
+              {onChooseKittingOrders && (
+                <button
+                  type="button"
+                  className="fp-btn fp-btn-sm"
+                  onClick={() => onChooseKittingOrders([])}
+                  title="Print kitting cards for several orders at once, without opening each one"
+                >
+                  <Icon icon={Tag} />
+                  Print Kitting Cards…
+                </button>
+              )}
               <button
                 type="button"
                 className="fp-btn fp-btn-sm"
@@ -547,7 +582,8 @@ export const AllOrdersBoardView: React.FC<{
                 compositeSide={compositeSide}
                 partColumns={boardDensity === "stamps" ? 4 : (getShopSettings().part_grid_preferred_columns === 4 ? 4 : 3)}
                 selected={selectedOrderIds.has(order.id)}
-                onToggleSelect={(id) => toggleSelectOrder(id)}
+                onToggleSelect={(id, e) => toggleSelectOrder(id, !!e?.shiftKey)}
+                selectedCount={selectedOrderIds.size}
                 onOpenOrder={(id) => onSelectOrder(selectedOrderId === id ? null : id)}
                 onOpenFolder={(id) =>
                   setFolderOrderId((prev) => (prev === id ? null : id))

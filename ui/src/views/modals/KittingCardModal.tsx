@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { BrandLogo } from "../../components/BrandLogo";
 import { printCurrentWindow } from "../../tauriInvoke";
@@ -10,6 +10,7 @@ import { OrderLinePicture } from "../../orderLineThumbs";
 import { Printer } from "lucide-react";
 import { Icon } from "../../icons";
 import { KittingBlock, kittingBlocks } from "./kittingPages";
+import { PagePreview, type PreviewPage } from "../../components/PagePreview";
 
 /**
  * Kitting card picture for one order line: the full product as ordered, in the line's colors.
@@ -289,90 +290,14 @@ async function waitForKittingPictures(root: HTMLElement | null, timeoutMs = 8000
 }
 
 /**
- * 1:1 port of `KittingCardPrint.swift` & `KittingCardFace.swift` (4×6 inch Kitting Card).
- */
-export const KittingCardModal: React.FC<{
-  orders: Order[];
-  onClose: () => void;
-}> = ({ orders, onClose }) => {
-  const sheetRef = useRef<HTMLDivElement>(null);
-  const [printing, setPrinting] = useState(false);
-  if (orders.length === 0) return null;
-  return (
-    <div className="fp-modal-backdrop" onClick={onClose}>
-      <div
-        className="fp-modal-window" role="dialog" aria-modal="true"
-        style={{ width: "min(640px, 94vw)", maxHeight: "88vh" }}
-        onClick={(e) => e.stopPropagation()}
-      >
-        <div className="fp-modal-header">
-          <div>
-            <div className="fp-modal-title">
-              Kitting Card Preview ({orders.length}{" "}
-              {orders.length === 1 ? "order" : "orders"})
-            </div>
-            <div style={{ fontSize: 12, color: "rgba(235,235,245,0.6)" }}>
-              Prints one card per page, on the paper picked in the print dialog
-            </div>
-          </div>
-          <div style={{ display: "flex", gap: 8 }}>
-            <button
-              type="button"
-              className="fp-btn fp-btn-sm fp-btn-primary"
-              disabled={printing}
-              onClick={async () => {
-                setPrinting(true);
-                try {
-                  await waitForKittingPictures(sheetRef.current);
-                  await printCurrentWindow();
-                } catch (e) {
-                  notifyError("The kitting card didn't print", e);
-                } finally {
-                  setPrinting(false);
-                }
-              }}
-            >
-              {!printing && <Icon icon={Printer} />}
-              {printing ? "Preparing…" : "Print Kitting Card"}
-            </button>
-            <button type="button" className="fp-btn fp-btn-sm" onClick={onClose}>
-              Done
-            </button>
-          </div>
-        </div>
-        <div
-          className="fp-modal-body"
-          style={{
-            display: "flex",
-            flexDirection: "column",
-            gap: 16,
-            alignItems: "center",
-          }}
-        >
-          <KittingCards orders={orders} sizes={KITTING_SIZES.screen} />
-        </div>
-      </div>
-      {/* What the native print prints: a copy of the cards as a direct child of <body>, outside
-          the app shell and this fixed overlay (see the @media print rules in index.css). */}
-      {createPortal(
-        <div className="fp-kitting-print-sheet" ref={sheetRef}>
-          <KittingCards orders={orders} sizes={KITTING_SIZES.print} paginate />
-        </div>,
-        document.body
-      )}
-    </div>
-  );
-};
-
-/**
  * Kitting card sizes in CSS px (96 px = 1 in, 4 px = 3 pt). Print is sized for a Letter or A4
  * page: a 2.25-2.5 in product picture per line (composite or saved), 0.23 in check boxes, 0.55 in part pictures, 12 pt
- * part text in 0.7 in rows, 22.5 pt customer name. The on-screen preview is a smaller version.
+ * part text in 0.7 in rows, 22.5 pt customer name.
  * `beside`: how many part rows sit next to the picture (one column); the rest go below it in
  * two columns across the whole line, so "Part · Color" stays on one line on Letter and A4.
+ * The preview shows these same sizes, scaled down to the window.
  */
 const KITTING_SIZES = {
-  screen: { card: 560, picture: 150, check: 14, swatch: 11, thumb: 34, part: 12.5, title: 15, name: 22, meta: 12, notes: 12, footer: 11, row: 40, beside: 3 },
   print: { card: 384, picture: 240, check: 22, swatch: 15, thumb: 53, part: 16, title: 21, name: 30, meta: 16, notes: 15, footer: 13, row: 67, beside: 3 },
 };
 type KittingSizes = (typeof KITTING_SIZES)["print"];
@@ -383,13 +308,10 @@ function cardUnits(line: OrderLine): PartUnit[] {
 }
 
 /**
- * The card's product blocks. On screen each line is one block; the print copy is split into
- * page-sized blocks (see kittingPages.ts) so no product is cut off at a page edge.
+ * The card's product blocks, split into page-sized blocks (see kittingPages.ts) so no product
+ * is cut off at a page edge. The preview and the print both use them.
  */
-function cardBlocks(ord: Order, z: KittingSizes, paginate: boolean): KittingBlock[] {
-  if (!paginate) {
-    return ord.lines.map((line, i) => ({ line: i, start: 0, end: cardUnits(line).length, continued: false, newPage: false }));
-  }
+function cardBlocks(ord: Order, z: KittingSizes): KittingBlock[] {
   // Top of the first page: logo, customer and order code, and the notes (about 90 characters
   // a line at the print size).
   const notesLines = ord.notes ? Math.ceil((ord.notes.length + 8) / 90) : 0;
@@ -478,121 +400,237 @@ const KittingLineBlock: React.FC<{ order: Order; block: KittingBlock; z: Kitting
   );
 };
 
-/** The kitting card faces, one per order (the preview and the print sheet both draw these). */
-const KittingCards: React.FC<{ orders: Order[]; sizes: KittingSizes; paginate?: boolean }> = ({ orders, sizes: z, paginate = false }) => (
+/** Pages of one order's card: the page-sized product blocks grouped by where each page starts. */
+function cardPages(ord: Order, z: KittingSizes): KittingBlock[][] {
+  const pages: KittingBlock[][] = [];
+  for (const blk of cardBlocks(ord, z)) {
+    if (blk.newPage || pages.length === 0) pages.push([]);
+    pages[pages.length - 1].push(blk);
+  }
+  return pages.length ? pages : [[]];
+}
+
+/** The top of an order's first page: logo, customer and order code, counts, notes. */
+const KittingHeader: React.FC<{ ord: Order; z: KittingSizes }> = ({ ord, z }) => {
+  const trackedUnits = ord.lines.flatMap(cardUnits);
+  return (
+    <>
+      <div style={{ display: "flex", justifyContent: "center", marginBottom: 8 }}>
+        <BrandLogo height={36} dark onlyCustom />
+      </div>
+      <div
+        style={{
+          display: "flex",
+          justifyContent: "space-between",
+          alignItems: "flex-start",
+          borderBottom: "2px solid #0f172a",
+          paddingBottom: 10,
+          marginBottom: 12,
+        }}
+      >
+        <div>
+          <div className="fp-kitting-customer" style={{ fontSize: z.name, fontWeight: 900, lineHeight: 1.15 }}>
+            {ord.customer_name}
+          </div>
+          <div
+            style={{
+              fontSize: z.meta,
+              fontFamily: "ui-monospace, SFMono-Regular, monospace",
+              fontWeight: 700,
+              color: "#334155",
+              marginTop: 2,
+            }}
+          >
+            {ord.order_code}
+          </div>
+        </div>
+        <div style={{ textAlign: "right" }}>
+          {ord.is_rush && (
+            <div
+              style={{
+                display: "inline-block",
+                padding: "2px 8px",
+                borderRadius: 4,
+                background: "#dc2626",
+                color: "#fff",
+                fontSize: z.meta,
+                fontWeight: 900,
+              }}
+            >
+              RUSH
+            </div>
+          )}
+          <div style={{ fontSize: z.meta, color: "#475569", marginTop: 4 }}>
+            {ord.lines.length} item{ord.lines.length === 1 ? "" : "s"} · {trackedUnits.length} parts
+          </div>
+        </div>
+      </div>
+
+      {ord.notes && (
+        <div
+          style={{
+            padding: "6px 10px",
+            borderRadius: 6,
+            background: "#f1f5f9",
+            border: "1px solid #cbd5e1",
+            fontSize: z.notes,
+            marginBottom: 12,
+          }}
+        >
+          <strong>Notes:</strong> {ord.notes}
+        </div>
+      )}
+    </>
+  );
+};
+
+const KittingFooter: React.FC<{ z: KittingSizes }> = ({ z }) => (
+  <div
+    className="fp-kitting-footer"
+    style={{
+      borderTop: "1px solid #cbd5e1",
+      paddingTop: 8,
+      marginTop: 14,
+      display: "flex",
+      justifyContent: "space-between",
+      fontSize: z.footer,
+      color: "#64748b",
+    }}
+  >
+    <span>FarmPrint Kitting Card</span>
+    <span>QC Checked: ______</span>
+  </div>
+);
+
+/** The product blocks of one page (or, in print, of the whole card). */
+const KittingLines: React.FC<{ ord: Order; blocks: KittingBlock[]; z: KittingSizes }> = ({ ord, blocks, z }) => (
+  <div className="fp-kitting-lines" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+    {blocks.map((blk) => (
+      <KittingLineBlock key={`${blk.line}:${blk.start}`} order={ord} block={blk} z={z} />
+    ))}
+  </div>
+);
+
+/** The page sheets the preview shows: one per page of each order's card. */
+function previewPages(orders: Order[], z: KittingSizes): PreviewPage[] {
+  return orders.flatMap((ord) => {
+    const pages = cardPages(ord, z);
+    return pages.map((blocks, i) => ({
+      key: `${ord.id}:${i}`,
+      caption: `${ord.customer_name} · ${ord.order_code} · page ${i + 1} of ${pages.length}`,
+      node: (
         <>
-          {orders.map((ord) => {
-            const trackedUnits = ord.lines.flatMap(cardUnits);
-            return (
-              <div
-                key={ord.id}
-                className="fp-kitting-card"
-                style={{
-                  width: z.card,
-                  minHeight: 520,
-                  background: "#ffffff",
-                  color: "#0f172a",
-                  borderRadius: 12,
-                  padding: "20px 22px",
-                  boxShadow: "0 12px 32px rgba(0,0,0,0.45)",
-                  display: "flex",
-                  flexDirection: "column",
-                  justifyContent: "space-between",
-                  fontFamily: "-apple-system, BlinkMacSystemFont, sans-serif",
-                }}
-              >
-                <div>
-                  <div style={{ display: "flex", justifyContent: "center", marginBottom: 8 }}>
-                    <BrandLogo height={36} dark onlyCustom />
-                  </div>
-                  <div
-                    style={{
-                      display: "flex",
-                      justifyContent: "space-between",
-                      alignItems: "flex-start",
-                      borderBottom: "2px solid #0f172a",
-                      paddingBottom: 10,
-                      marginBottom: 12,
-                    }}
-                  >
-                    <div>
-                      <div className="fp-kitting-customer" style={{ fontSize: z.name, fontWeight: 900, lineHeight: 1.15 }}>
-                        {ord.customer_name}
-                      </div>
-                      <div
-                        style={{
-                          fontSize: z.meta,
-                          fontFamily: "ui-monospace, SFMono-Regular, monospace",
-                          fontWeight: 700,
-                          color: "#334155",
-                          marginTop: 2,
-                        }}
-                      >
-                        {ord.order_code}
-                      </div>
-                    </div>
-                    <div style={{ textAlign: "right" }}>
-                      {ord.is_rush && (
-                        <div
-                          style={{
-                            display: "inline-block",
-                            padding: "2px 8px",
-                            borderRadius: 4,
-                            background: "#dc2626",
-                            color: "#fff",
-                            fontSize: z.meta,
-                            fontWeight: 900,
-                          }}
-                        >
-                          RUSH
-                        </div>
-                      )}
-                      <div style={{ fontSize: z.meta, color: "#475569", marginTop: 4 }}>
-                        {ord.lines.length} item{ord.lines.length === 1 ? "" : "s"} ·{" "}
-                        {trackedUnits.length} parts
-                      </div>
-                    </div>
-                  </div>
-
-                  {ord.notes && (
-                    <div
-                      style={{
-                        padding: "6px 10px",
-                        borderRadius: 6,
-                        background: "#f1f5f9",
-                        border: "1px solid #cbd5e1",
-                        fontSize: z.notes,
-                        marginBottom: 12,
-                      }}
-                    >
-                      <strong>Notes:</strong> {ord.notes}
-                    </div>
-                  )}
-
-                  <div className="fp-kitting-lines" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-                    {cardBlocks(ord, z, paginate).map((blk) => (
-                      <KittingLineBlock key={`${blk.line}:${blk.start}`} order={ord} block={blk} z={z} />
-                    ))}
-                  </div>
-                </div>
-
-                <div
-                  className="fp-kitting-footer"
-                  style={{
-                    borderTop: "1px solid #cbd5e1",
-                    paddingTop: 8,
-                    marginTop: 14,
-                    display: "flex",
-                    justifyContent: "space-between",
-                    fontSize: z.footer,
-                    color: "#64748b",
-                  }}
-                >
-                  <span>FarmPrint Kitting Card</span>
-                  <span>QC Checked: ______</span>
-                </div>
-              </div>
-            );
-          })}
+          {i === 0 && <KittingHeader ord={ord} z={z} />}
+          <KittingLines ord={ord} blocks={blocks} z={z} />
+          {i === pages.length - 1 && <KittingFooter z={z} />}
         </>
+      ),
+    }));
+  });
+}
+
+/**
+ * The kitting card preview and print. The preview draws the same pages the print does (page
+ * sheets, with the page breaks where the paper breaks); the native print uses a copy of the
+ * cards outside the app (see the @media print rules in index.css).
+ */
+export const KittingCardModal: React.FC<{
+  orders: Order[];
+  onClose: () => void;
+}> = ({ orders, onClose }) => {
+  const sheetRef = useRef<HTMLDivElement>(null);
+  const [printing, setPrinting] = useState(false);
+  const z = KITTING_SIZES.print;
+  const pages = useMemo(() => previewPages(orders, z), [orders, z]);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  if (orders.length === 0) return null;
+  const many = orders.length > 1;
+  return (
+    <div className="fp-modal-backdrop" onClick={onClose}>
+      <div
+        className="fp-modal-window"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Kitting Card Preview"
+        style={{ width: "min(900px, 94vw)", height: "min(90vh, 1040px)" }}
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="fp-modal-header" style={{ flex: "none" }}>
+          <div>
+            <div className="fp-modal-title">
+              Kitting Card Preview ({orders.length} {many ? "orders" : "order"} · {pages.length} {pages.length === 1 ? "page" : "pages"})
+            </div>
+            <div style={{ fontSize: 12, color: "rgba(235,235,245,0.6)" }}>
+              Each order starts on a new page. Shown on Letter; it prints on the paper picked in the print dialog.
+            </div>
+          </div>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button
+              type="button"
+              className="fp-btn fp-btn-sm fp-btn-primary"
+              disabled={printing}
+              onClick={async () => {
+                setPrinting(true);
+                try {
+                  await waitForKittingPictures(sheetRef.current);
+                  await printCurrentWindow();
+                } catch (e) {
+                  notifyError(many ? "The kitting cards didn't print" : "The kitting card didn't print", e);
+                } finally {
+                  setPrinting(false);
+                }
+              }}
+            >
+              {!printing && <Icon icon={Printer} />}
+              {printing ? "Preparing…" : many ? "Print Kitting Cards" : "Print Kitting Card"}
+            </button>
+            <button type="button" className="fp-btn fp-btn-sm" onClick={onClose}>
+              Done
+            </button>
+          </div>
+        </div>
+        <PagePreview pages={pages} ariaLabel="Kitting card pages" />
+      </div>
+      {/* What the native print prints: a copy of the cards as a direct child of <body>, outside
+          the app shell and this fixed overlay (see the @media print rules in index.css). */}
+      {createPortal(
+        <div className="fp-print-root fp-kitting-print-sheet" ref={sheetRef}>
+          <KittingCards orders={orders} sizes={z} />
+        </div>,
+        document.body
+      )}
+    </div>
+  );
+};
+
+/** The print copy of the cards, one per order (laid out by the @media print rules). */
+const KittingCards: React.FC<{ orders: Order[]; sizes: KittingSizes }> = ({ orders, sizes: z }) => (
+  <>
+    {orders.map((ord) => (
+      <div
+        key={ord.id}
+        className="fp-kitting-card"
+        style={{
+          width: z.card,
+          background: "#ffffff",
+          color: "#0f172a",
+          fontFamily: "-apple-system, BlinkMacSystemFont, sans-serif",
+        }}
+      >
+        <div>
+          <KittingHeader ord={ord} z={z} />
+          <KittingLines ord={ord} blocks={cardBlocks(ord, z)} z={z} />
+        </div>
+        <KittingFooter z={z} />
+      </div>
+    ))}
+  </>
 );
