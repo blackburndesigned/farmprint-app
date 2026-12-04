@@ -16,6 +16,8 @@ export interface PreparedMesh {
   positions: Float32Array; // expanded, 3 per corner
   normals: Float32Array; // smooth with crease split
   vertexCount: number;
+  /** Output triangle -> source triangle (welding drops degenerate triangles, so they differ). */
+  srcTri: Int32Array;
 }
 
 const CREASE_DEGREES = 35;
@@ -167,9 +169,12 @@ export function prepareMesh(
   for (let t = 0; t < triCount; t++) validCount += valid[t];
   const outP = new Float32Array(validCount * 9);
   const outN = new Float32Array(validCount * 9);
+  const srcTri = new Int32Array(validCount);
   let o = 0;
+  let ot = 0;
   for (let t = 0; t < triCount; t++) {
     if (!valid[t]) continue;
+    srcTri[ot++] = t;
     for (let k = 0; k < 3; k++) {
       const src = idx[t * 3 + k];
       outP[o] = positions[src * 3]; outP[o + 1] = positions[src * 3 + 1]; outP[o + 2] = positions[src * 3 + 2];
@@ -177,7 +182,7 @@ export function prepareMesh(
       o += 3;
     }
   }
-  return { positions: outP, normals: outN, vertexCount: validCount * 3 };
+  return { positions: outP, normals: outN, vertexCount: validCount * 3, srcTri };
 }
 
 // ---- Cache --------------------------------------------------------------------
@@ -187,6 +192,9 @@ interface CacheEntry {
   gen: number;
   pos: WebGLBuffer | null;
   nrm: WebGLBuffer | null;
+  /** Triangle-id colors for the paint pick pass (built on first pick). */
+  ids: WebGLBuffer | null;
+  idsGen: number;
 }
 const NO_INDICES = {};
 const meshCache = new WeakMap<object, WeakMap<object, CacheEntry>>();
@@ -198,10 +206,27 @@ function entryFor(positions: ArrayLike<number>, indices?: ArrayLike<number> | nu
   if (!inner) { inner = new WeakMap(); meshCache.set(pKey, inner); }
   let e = inner.get(iKey);
   if (!e) {
-    e = { prepared: prepareMesh(positions, indices), gen: -1, pos: null, nrm: null };
+    e = { prepared: prepareMesh(positions, indices), gen: -1, pos: null, nrm: null, ids: null, idsGen: -1 };
     inner.set(iKey, e);
   }
   return e;
+}
+
+/** Per-vertex paint colors, expanded from a per-source-triangle tint. Cached per tint array. */
+const tintCache = new WeakMap<Uint8Array, { gen: number; buf: WebGLBuffer | null; entry: CacheEntry }>();
+
+function expandTint(prepared: PreparedMesh, tint: Uint8Array): Uint8Array {
+  const out = new Uint8Array(prepared.vertexCount * 4);
+  const tris = prepared.srcTri.length;
+  for (let t = 0; t < tris; t++) {
+    const s = prepared.srcTri[t] * 4;
+    if (s + 3 >= tint.length || tint[s + 3] === 0) continue;
+    for (let k = 0; k < 3; k++) {
+      const o = (t * 3 + k) * 4;
+      out[o] = tint[s]; out[o + 1] = tint[s + 1]; out[o + 2] = tint[s + 2]; out[o + 3] = tint[s + 3];
+    }
+  }
+  return out;
 }
 
 // ---- GL context -----------------------------------------------------------------
@@ -209,12 +234,15 @@ function entryFor(positions: ArrayLike<number>, indices?: ArrayLike<number> | nu
 const VS = `
 attribute vec3 aPos;
 attribute vec3 aNrm;
+attribute vec4 aTint;
 uniform mat4 uMVP;
 varying vec3 vN;
 varying vec3 vP;
+varying vec4 vTint;
 void main() {
   vN = aNrm;
   vP = aPos;
+  vTint = aTint;
   gl_Position = uMVP * vec4(aPos, 1.0);
 }`;
 
@@ -226,6 +254,7 @@ const FS = `
 precision highp float;
 varying vec3 vN;
 varying vec3 vP;
+varying vec4 vTint;     // painted face color (a = 0 when not painted)
 uniform vec3 uColor;
 uniform vec3 uLight;
 uniform vec3 uEye;
@@ -237,7 +266,13 @@ uniform float uGain;
 uniform float uDark;
 uniform float uSelected;
 uniform float uAlpha;   // filament opacity (1 = solid)
+uniform float uPaintOnly; // 1: draw only painted faces (others clear, still depth-tested)
 void main() {
+  if (uPaintOnly > 0.5 && vTint.a < 0.5) {
+    gl_FragColor = vec4(0.0);
+    return;
+  }
+  vec3 baseColor = mix(uColor, vTint.rgb, vTint.a);
   vec3 n = normalize(vN);
   vec3 V = uOrtho > 0.5 ? normalize(uViewDir) : normalize(uEye - vP);
 #ifdef FP_DERIV
@@ -271,7 +306,7 @@ void main() {
       // Creator rig: key 900 + fill 350 directional, ambient 280 (SceneKit 1000 = 1.0), with the
       // fill aimed at normalize(-0.55*L + (0.2,0.3,0.4)). SceneKit shades in linear space and
       // outputs sRGB, so the part color is linearized first and encoded at the end.
-      vec3 albedo = pow(uColor, vec3(2.2));
+      vec3 albedo = pow(baseColor, vec3(2.2));
       vec3 Lf = normalize(L * -0.55 + vec3(0.2, 0.3, 0.4));
       float kI = 0.9 * key, fI = 0.35 * fill, aI = 0.28 * amb;
       float dK = max(dot(n, L), 0.0), dF = max(dot(n, Lf), 0.0);
@@ -305,7 +340,7 @@ void main() {
     }
   }
   // Soft-knee tone map instead of a hard clamp.
-  vec3 lin = max(uColor * shade + spec, vec3(0.0));
+  vec3 lin = max(baseColor * shade + spec, vec3(0.0));
   vec3 over = max(lin - vec3(0.7), vec3(0.0));
   vec3 c = min(lin, vec3(0.7)) + 0.3 * (vec3(1.0) - exp(-over / 0.3));
   if (uSelected > 0.5) {
@@ -329,7 +364,10 @@ interface GLState {
   prog: WebGLProgram;
   aPos: number;
   aNrm: number;
+  aTint: number;
   u: Record<string, WebGLUniformLocation | null>;
+  /** Triangle-id program and target for the paint pick (created on first pick). */
+  pick?: { prog: WebGLProgram; aPos: number; aId: number; uMVP: WebGLUniformLocation | null; uPart: WebGLUniformLocation | null; fbo: WebGLFramebuffer | null; color: WebGLTexture | null; depth: WebGLRenderbuffer | null; w: number; h: number } | null;
   gen: number;
   lost: boolean;
 }
@@ -350,7 +388,7 @@ function compile(gl: WebGLRenderingContext, type: number, src: string): WebGLSha
   return s;
 }
 
-function initProgram(st: Omit<GLState, "prog" | "aPos" | "aNrm" | "u" | "gen"> & Partial<GLState>): boolean {
+function initProgram(st: Omit<GLState, "prog" | "aPos" | "aNrm" | "aTint" | "u" | "gen"> & Partial<GLState>): boolean {
   const gl = st.gl as WebGLRenderingContext;
   const isGL2 = typeof WebGL2RenderingContext !== "undefined" && gl instanceof WebGL2RenderingContext;
   let vsSrc = VS, fsSrc = FS;
@@ -372,13 +410,16 @@ function initProgram(st: Omit<GLState, "prog" | "aPos" | "aNrm" | "u" | "gen"> &
   if (!prog) return false;
   gl.attachShader(prog, vs);
   gl.attachShader(prog, fs);
+  gl.bindAttribLocation(prog, 0, "aPos"); // attribute 0 always has a buffer bound
   gl.linkProgram(prog);
   if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return false;
   st.prog = prog;
   st.aPos = gl.getAttribLocation(prog, "aPos");
   st.aNrm = gl.getAttribLocation(prog, "aNrm");
+  st.aTint = gl.getAttribLocation(prog, "aTint");
+  st.pick = null; // rebuilt on demand (also after a lost context)
   st.u = {};
-  for (const name of ["uMVP", "uColor", "uLight", "uEye", "uViewDir", "uOrtho", "uStyle", "uKFA", "uGain", "uDark", "uSelected", "uAlpha"]) {
+  for (const name of ["uMVP", "uColor", "uLight", "uEye", "uViewDir", "uOrtho", "uStyle", "uKFA", "uGain", "uDark", "uSelected", "uAlpha", "uPaintOnly"]) {
     st.u[name] = gl.getUniformLocation(prog, name);
   }
   st.gen = ++generation;
@@ -434,6 +475,8 @@ export interface GLPart {
   positions: ArrayLike<number>;
   indices?: ArrayLike<number> | null;
   selected?: boolean;
+  /** Painted faces: RGBA per source triangle (A 255 = painted, 0 = part color). Pictures only. */
+  tint?: Uint8Array | null;
 }
 
 function hexRGB(hex: string): [number, number, number] {
@@ -464,6 +507,8 @@ interface DrawParams {
   kfa: [number, number, number];
   gain: number;
   thumbColors: boolean;
+  /** Draw only painted faces (the paint overlay bake); unpainted faces stay clear but occlude. */
+  paintOnly?: boolean;
 }
 
 /**
@@ -532,6 +577,7 @@ function drawParts(st: GLState, parts: GLPart[], p: DrawParams): boolean {
   gl.uniform1f(u.uStyle, p.style);
   gl.uniform3fv(u.uKFA, p.kfa);
   gl.uniform1f(u.uGain, p.gain);
+  gl.uniform1f(u.uPaintOnly, p.paintOnly ? 1 : 0);
   const drawOne = (part: GLPart) => {
     if (!part.positions || part.positions.length < 9) return;
     const e = entryFor(part.positions, part.indices);
@@ -551,6 +597,26 @@ function drawParts(st: GLState, parts: GLPart[], p: DrawParams): boolean {
     gl.bindBuffer(gl.ARRAY_BUFFER, e.nrm);
     gl.enableVertexAttribArray(st.aNrm);
     gl.vertexAttribPointer(st.aNrm, 3, gl.FLOAT, false, 0, 0);
+    if (st.aTint >= 0) {
+      const tint = part.tint && part.tint.length >= 4 ? part.tint : null;
+      if (tint) {
+        let tc = tintCache.get(tint);
+        if (!tc || tc.gen !== st.gen || tc.entry !== e) {
+          const buf = gl.createBuffer();
+          gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+          gl.bufferData(gl.ARRAY_BUFFER, expandTint(e.prepared, tint), gl.STATIC_DRAW);
+          if (tc?.buf && tc.gen === st.gen) gl.deleteBuffer(tc.buf);
+          tc = { gen: st.gen, buf, entry: e };
+          tintCache.set(tint, tc);
+        }
+        gl.bindBuffer(gl.ARRAY_BUFFER, tc.buf);
+        gl.enableVertexAttribArray(st.aTint);
+        gl.vertexAttribPointer(st.aTint, 4, gl.UNSIGNED_BYTE, true, 0, 0);
+      } else {
+        gl.disableVertexAttribArray(st.aTint);
+        gl.vertexAttrib4f(st.aTint, 0, 0, 0, 0);
+      }
+    }
     let [r, g, b] = hexRGB(part.hex);
     let dark = 0;
     if (p.thumbColors) {
@@ -560,7 +626,8 @@ function drawParts(st: GLState, parts: GLPart[], p: DrawParams): boolean {
     gl.uniform3f(u.uColor, r / 255, g / 255, b / 255);
     gl.uniform1f(u.uDark, dark);
     gl.uniform1f(u.uSelected, part.selected ? 1 : 0);
-    const alpha = hexAlpha(part.hex);
+    // The paint overlay is solid: painted faces read as color on top of the tinted layer.
+    const alpha = p.paintOnly ? 1 : hexAlpha(part.hex);
     gl.uniform1f(u.uAlpha, alpha);
     if (alpha < 0.999) {
       // Back faces first, then front faces, so a single translucent shell reads correctly.
@@ -575,8 +642,8 @@ function drawParts(st: GLState, parts: GLPart[], p: DrawParams): boolean {
     }
   };
   // Opaque first (depth write on), then translucent back-to-front with blending, depth write off.
-  const opaque = parts.filter((pt) => hexAlpha(pt.hex) >= 0.999);
-  const clear = parts.filter((pt) => hexAlpha(pt.hex) < 0.999);
+  const opaque = parts.filter((pt) => p.paintOnly || hexAlpha(pt.hex) >= 0.999);
+  const clear = parts.filter((pt) => !p.paintOnly && hexAlpha(pt.hex) < 0.999);
   gl.disable(gl.BLEND);
   gl.depthMask(true);
   for (const part of opaque) drawOne(part);
@@ -618,10 +685,25 @@ export function renderViewportGL(opts: {
   keyIntensity: number;
   fillIntensity: number;
   ambientIntensity: number;
+  /** Only painted faces (the paint overlay bake). */
+  paintOnly?: boolean;
 }): HTMLCanvasElement | null {
   const st = getState();
   if (!st) return null;
-  const { width, height, camera, bounds } = opts;
+  const { width, height } = opts;
+  const v = viewportMatrices(width, height, opts.camera, opts.bounds);
+  const style = opts.shading === "depth" ? 1 : opts.shading === "cel" ? 2 : 0;
+  const ok = drawParts(st, opts.parts, {
+    width, height, mvp: v.mvp, light: normalize(opts.camera.light), eye: v.eye, viewDir: v.f, ortho: false, style,
+    kfa: [opts.keyIntensity / 900, opts.fillIntensity / 350, opts.ambientIntensity / 280], gain: 1, thumbColors: false,
+    paintOnly: opts.paintOnly,
+  });
+  // A paint overlay has clear pixels next to painted ones; un-premultiply so edges don't darken.
+  return ok ? outputCanvas(st, !!opts.paintOnly || partsHaveTranslucency(opts.parts)) : null;
+}
+
+/** View/projection of the viewport camera (bounding-sphere fit, 32° vertical lens). */
+function viewportMatrices(width: number, height: number, camera: CameraState, bounds: Bounds | null): { mvp: Mat4; eye: Vec3; f: Vec3 } {
   // Fit the bounding sphere into the smaller of the two field-of-view angles (the square
   // thumbnail crop when the viewport is wide), then apply the user's zoom.
   const aspect = width / Math.max(1, height);
@@ -658,12 +740,176 @@ export function renderViewportGL(opts: {
     0, 0, (far + near) / (near - far), -1,
     0, 0, (2 * far * near) / (near - far), 0,
   ]);
-  const style = opts.shading === "depth" ? 1 : opts.shading === "cel" ? 2 : 0;
-  const ok = drawParts(st, opts.parts, {
-    width, height, mvp: mul(proj, viewM), light: normalize(camera.light), eye, viewDir: f, ortho: false, style,
-    kfa: [opts.keyIntensity / 900, opts.fillIntensity / 350, opts.ambientIntensity / 280], gain: 1, thumbColors: false,
+  return { mvp: mul(proj, viewM), eye, f };
+}
+
+// ---- Paint pick: which triangle is under the pointer ---------------------------------
+
+const PICK_VS = `
+attribute vec3 aPos;
+attribute vec3 aId;
+uniform mat4 uMVP;
+varying vec3 vId;
+void main() {
+  vId = aId;
+  gl_Position = uMVP * vec4(aPos, 1.0);
+}`;
+
+const PICK_FS = `
+precision highp float;
+varying vec3 vId;
+uniform float uPart;
+void main() {
+  gl_FragColor = vec4(vId, uPart);
+}`;
+
+function pickState(st: GLState): NonNullable<GLState["pick"]> | null {
+  if (st.pick) return st.pick;
+  const gl = st.gl as WebGLRenderingContext;
+  const isGL2 = typeof WebGL2RenderingContext !== "undefined" && gl instanceof WebGL2RenderingContext;
+  const vsSrc = isGL2 ? "#version 300 es\n" + PICK_VS.replace(/attribute /g, "in ").replace(/varying /g, "out ") : PICK_VS;
+  const fsSrc = isGL2
+    ? "#version 300 es\n" + PICK_FS.replace(/varying /g, "in ").replace("void main() {", "out vec4 fpColor;\nvoid main() {").replace(/gl_FragColor/g, "fpColor")
+    : PICK_FS;
+  const vs = compile(gl, gl.VERTEX_SHADER, vsSrc.trim());
+  const fs = compile(gl, gl.FRAGMENT_SHADER, fsSrc.trim());
+  if (!vs || !fs) return null;
+  const prog = gl.createProgram();
+  if (!prog) return null;
+  gl.attachShader(prog, vs);
+  gl.attachShader(prog, fs);
+  gl.bindAttribLocation(prog, 0, "aPos");
+  gl.linkProgram(prog);
+  if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) return null;
+  st.pick = {
+    prog,
+    aPos: gl.getAttribLocation(prog, "aPos"),
+    aId: gl.getAttribLocation(prog, "aId"),
+    uMVP: gl.getUniformLocation(prog, "uMVP"),
+    uPart: gl.getUniformLocation(prog, "uPart"),
+    fbo: null, color: null, depth: null, w: 0, h: 0,
+  };
+  return st.pick;
+}
+
+/**
+ * GPU triangle pick for Paint mode: renders triangle ids (no antialiasing) into an offscreen
+ * target with the viewport camera and reads the one pixel under (x, y) (CSS pixels, origin
+ * top-left). Returns the part index into `parts` and its source triangle, `null` for empty
+ * space, or `undefined` when WebGL is unavailable (the caller can ray-pick instead).
+ */
+export function pickTriangleGL(opts: {
+  width: number;
+  height: number;
+  x: number;
+  y: number;
+  camera: CameraState;
+  bounds: Bounds | null;
+  parts: Array<{ positions: ArrayLike<number>; indices?: ArrayLike<number> | null }>;
+}): { part: number; tri: number } | null | undefined {
+  const st = getState();
+  if (!st) return undefined;
+  const gl = st.gl as WebGLRenderingContext;
+  if (gl.isContextLost()) return undefined;
+  const ps = pickState(st);
+  if (!ps || opts.parts.length > 254) return undefined;
+  const w = Math.max(1, Math.round(opts.width)), h = Math.max(1, Math.round(opts.height));
+  const px = Math.floor(opts.x), py = h - 1 - Math.floor(opts.y);
+  if (px < 0 || py < 0 || px >= w || py >= h) return null;
+  if (!ps.fbo || ps.w !== w || ps.h !== h) {
+    if (ps.fbo) gl.deleteFramebuffer(ps.fbo);
+    if (ps.color) gl.deleteTexture(ps.color);
+    if (ps.depth) gl.deleteRenderbuffer(ps.depth);
+    ps.fbo = gl.createFramebuffer();
+    // An RGBA8 texture: exact ids (WebGL1 renderbuffers only offer 4-5 bits per channel).
+    ps.color = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, ps.color);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, w, h, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.bindTexture(gl.TEXTURE_2D, null);
+    const isGL2 = typeof WebGL2RenderingContext !== "undefined" && gl instanceof WebGL2RenderingContext;
+    ps.depth = gl.createRenderbuffer();
+    gl.bindRenderbuffer(gl.RENDERBUFFER, ps.depth);
+    gl.renderbufferStorage(gl.RENDERBUFFER, isGL2 ? (gl as WebGL2RenderingContext).DEPTH_COMPONENT24 : gl.DEPTH_COMPONENT16, w, h);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, ps.fbo);
+    gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, ps.color, 0);
+    gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, ps.depth);
+    ps.w = w;
+    ps.h = h;
+  }
+  gl.bindFramebuffer(gl.FRAMEBUFFER, ps.fbo);
+  const done = () => { gl.disable(gl.SCISSOR_TEST); gl.bindFramebuffer(gl.FRAMEBUFFER, null); };
+  if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) { done(); return undefined; }
+  const v = viewportMatrices(w, h, opts.camera, opts.bounds);
+  gl.viewport(0, 0, w, h);
+  gl.enable(gl.SCISSOR_TEST);
+  gl.scissor(px, py, 1, 1);
+  gl.clearColor(0, 0, 0, 0);
+  gl.clearDepth(1);
+  gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);
+  gl.depthFunc(gl.LEQUAL);
+  gl.depthMask(true);
+  gl.disable(gl.BLEND);
+  gl.disable(gl.CULL_FACE);
+  gl.useProgram(ps.prog);
+  gl.uniformMatrix4fv(ps.uMVP, false, v.mvp);
+  // The main program's extra attributes must not stay enabled without a buffer here.
+  if (st.aNrm >= 0) gl.disableVertexAttribArray(st.aNrm);
+  if (st.aTint >= 0) gl.disableVertexAttribArray(st.aTint);
+  opts.parts.forEach((part, i) => {
+    if (!part.positions || part.positions.length < 9) return;
+    const e = entryFor(part.positions, part.indices);
+    const n = e.prepared.vertexCount;
+    if (!n) return;
+    if (e.gen !== st.gen) {
+      e.pos = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, e.pos);
+      gl.bufferData(gl.ARRAY_BUFFER, e.prepared.positions, gl.STATIC_DRAW);
+      e.nrm = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, e.nrm);
+      gl.bufferData(gl.ARRAY_BUFFER, e.prepared.normals, gl.STATIC_DRAW);
+      e.gen = st.gen;
+    }
+    if (!e.ids || e.idsGen !== st.gen) {
+      // Output triangle t+1 as 24-bit RGB on all three corners (0 = nothing).
+      const ids = new Uint8Array(n * 3);
+      for (let t = 0; t < n / 3; t++) {
+        const id = t + 1;
+        for (let k = 0; k < 3; k++) {
+          const o = (t * 3 + k) * 3;
+          ids[o] = id & 255; ids[o + 1] = (id >> 8) & 255; ids[o + 2] = (id >> 16) & 255;
+        }
+      }
+      e.ids = gl.createBuffer();
+      gl.bindBuffer(gl.ARRAY_BUFFER, e.ids);
+      gl.bufferData(gl.ARRAY_BUFFER, ids, gl.STATIC_DRAW);
+      e.idsGen = st.gen;
+    }
+    gl.bindBuffer(gl.ARRAY_BUFFER, e.pos);
+    gl.enableVertexAttribArray(ps.aPos);
+    gl.vertexAttribPointer(ps.aPos, 3, gl.FLOAT, false, 0, 0);
+    gl.bindBuffer(gl.ARRAY_BUFFER, e.ids);
+    gl.enableVertexAttribArray(ps.aId);
+    gl.vertexAttribPointer(ps.aId, 3, gl.UNSIGNED_BYTE, true, 0, 0);
+    gl.uniform1f(ps.uPart, (i + 1) / 255);
+    gl.drawArrays(gl.TRIANGLES, 0, n);
   });
-  return ok ? outputCanvas(st, partsHaveTranslucency(opts.parts)) : null;
+  const px4 = new Uint8Array(4);
+  gl.readPixels(px, py, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px4);
+  gl.disableVertexAttribArray(ps.aId);
+  done();
+  if (px4[3] === 0) return null;
+  const partIndex = px4[3] - 1;
+  const outTri = (px4[0] | (px4[1] << 8) | (px4[2] << 16)) - 1;
+  const part = opts.parts[partIndex];
+  if (!part || outTri < 0) return null;
+  const e = entryFor(part.positions, part.indices);
+  if (outTri >= e.prepared.srcTri.length) return null;
+  return { part: partIndex, tri: e.prepared.srcTri[outTri] };
 }
 
 /**

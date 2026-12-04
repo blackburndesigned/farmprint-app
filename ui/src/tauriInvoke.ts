@@ -1,4 +1,5 @@
 import { invoke as tauriInvoke, isTauri } from "@tauri-apps/api/core";
+import { attachPriceModes } from "./partCost";
 
 /**
  * Inside the desktop app every call goes through Tauri IPC (no network port).
@@ -82,6 +83,14 @@ async function rawInvoke<T>(cmd: string, args: Record<string, unknown>): Promise
 }
 
 export async function invoke<T = unknown>(
+  cmd: string,
+  args?: Record<string, unknown>
+): Promise<T> {
+  // Snapshots carry `price_modes`; copy each product's mode onto the product.
+  return attachPriceModes(await invokeRaw<T>(cmd, args));
+}
+
+async function invokeRaw<T>(
   cmd: string,
   args?: Record<string, unknown>
 ): Promise<T> {

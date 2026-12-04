@@ -1,6 +1,8 @@
 import React from "react";
 import { PartOrbitThumb } from "../StudioViewport3D";
+import { PaintedBadge } from "../studio/FacePaint";
 import { type ImportedStudioPart, type StudioPartRole } from "./importTypes";
+import { PartCostFields } from "./PartCostFields";
 import { FormSection, fieldStyle, iconChip, menuItem, menuPop, plainButton } from "./importFormUi";
 import { Eye, EyeOff, Trash2 } from "lucide-react";
 import { Icon } from "../../icons";
@@ -14,7 +16,7 @@ export const PartsStep: React.FC<{
   setSetAllOpen: React.Dispatch<React.SetStateAction<boolean>>;
   setAllOpen: boolean;
   setParts: React.Dispatch<React.SetStateAction<ImportedStudioPart[]>>;
-  colorChoices: { id: string; name: string; hex: string; label: string; }[];
+  colorChoices: { id: string; name: string; hex: string; label: string; costPerKg?: number; }[];
   togglePart: (id: string) => void;
   setRemovedPart: React.Dispatch<React.SetStateAction<ImportedStudioPart | null>>;
   removedPart: ImportedStudioPart | null;
@@ -23,11 +25,13 @@ export const PartsStep: React.FC<{
   setRemovedGroup: React.Dispatch<React.SetStateAction<{ group: { id: string; title: string; memberPartIds: string[]; }; index: number; } | null>>;
   productHasAddOns: boolean;
   setProductHasAddOns: React.Dispatch<React.SetStateAction<boolean>>;
-}> = ({ selectedIds, setPartGroups, parts, setSelectedIds, setSetAllOpen, setAllOpen, setParts, colorChoices, togglePart, setRemovedPart, removedPart, partGroups, removedGroup, setRemovedGroup, productHasAddOns, setProductHasAddOns }) => (
+  /** Painted faces per part id (tiles show them and a brush badge). */
+  paintTints?: Map<string, Uint8Array | null>;
+}> = ({ selectedIds, setPartGroups, parts, setSelectedIds, setSetAllOpen, setAllOpen, setParts, colorChoices, togglePart, setRemovedPart, removedPart, partGroups, removedGroup, setRemovedGroup, productHasAddOns, setProductHasAddOns, paintTints }) => (
   <div style={{ padding: "8px 12px 16px" }}>
     <FormSection
       title="Parts"
-      footer="Prints: tracked and printed. Color only: shown and colored on orders, not printed. Picture only: in the product picture only. The eye on a tile hides that part in the product picture (the part is still saved). Drag a part tile to turn it; that angle is saved as the part’s picture. The product picture comes from the big viewport. Click to multi-select; double-click a tile to reset its view. Group 2+ parts like Photoshop layers; edit names under tiles for image and .stl stems."
+      footer="Prints: tracked and printed; give each its material weight and cost (blank = not set; weight is filled from a sliced 3MF when there is one). Color only: shown and colored on orders, not printed. Picture only: in the product picture only. The eye on a tile hides that part in the product picture (the part is still saved). Drag a part tile to turn it; that angle is saved as the part’s picture. The product picture comes from the big viewport. Click to multi-select; double-click a tile to reset its view. Group 2+ parts like Photoshop layers; edit names under tiles for image and .stl stems."
       headerExtra={
         <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
           {selectedIds.length >= 2 && (
@@ -78,6 +82,8 @@ export const PartsStep: React.FC<{
       <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 12, minWidth: 0 }}>
         {parts.map((part) => {
           const selected = selectedIds.includes(part.id);
+          const filamentChoice = colorChoices.find((item) => item.name === part.defaultColorName && item.hex.toLowerCase() === part.defaultColorHex.toLowerCase())
+            || colorChoices.find((item) => item.hex.toLowerCase() === part.defaultColorHex.toLowerCase());
           return (
             <div key={part.id} style={{ display: "flex", flexDirection: "column", gap: 6, minWidth: 0, opacity: part.showInPicture ? 1 : 0.45 }}>
               <div style={{ position: "relative", aspectRatio: "1", borderRadius: 8, overflow: "hidden", border: selected ? "2.5px solid #0a84ff" : "1px solid color-mix(in srgb, canvastext 22%, transparent)", background: selected ? "color-mix(in srgb, #0a84ff 12%, transparent)" : "color-mix(in srgb, canvastext 4%, transparent)" }}>
@@ -89,7 +95,13 @@ export const PartsStep: React.FC<{
                   camera={part.thumbnailCamera}
                   onCameraChange={(cam) => setParts((prev) => prev.map((item) => item.id === part.id ? { ...item, thumbnailCamera: cam } : item))}
                   onTap={() => togglePart(part.id)}
+                  tint={paintTints?.get(part.id)}
                 />
+                {paintTints?.get(part.id) && (
+                  <div style={{ position: "absolute", left: 4, bottom: 4, pointerEvents: "none" }}>
+                    <PaintedBadge />
+                  </div>
+                )}
                 <div style={{ position: "absolute", top: 4, left: 4, right: 4, display: "flex", justifyContent: "space-between", pointerEvents: "none" }}>
                   <button
                     type="button"
@@ -162,6 +174,16 @@ export const PartsStep: React.FC<{
                   </div>
                 );
               })()}
+              {part.role === "Prints" && (
+                <PartCostFields
+                  partName={part.partName}
+                  grams={part.grams}
+                  unitCost={part.unitCost ?? 0}
+                  costPerKg={filamentChoice?.costPerKg ?? 0}
+                  onChange={({ grams, unitCost }) => setParts((prev) => prev.map((item) => item.id === part.id ? { ...item, grams, unitCost } : item))}
+                  inputStyle={fieldStyle}
+                />
+              )}
               <div style={{ fontSize: 9, opacity: 0.45, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{part.sourceFileName}</div>
             </div>
           );

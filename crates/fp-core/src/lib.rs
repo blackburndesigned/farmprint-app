@@ -5,6 +5,7 @@ pub mod feeders;
 pub mod insights;
 pub mod models;
 pub mod order_edit;
+pub mod part_cost;
 pub mod print_areas;
 pub mod sample;
 pub mod seed;
@@ -685,6 +686,7 @@ impl ShopLedger {
             orders,
             overstock,
             flow_events,
+            price_modes: self.load_price_modes()?,
         })
     }
 
@@ -1314,11 +1316,35 @@ impl ShopLedger {
         self.snapshot()
     }
 
+    /// Saves a product and its parts. The pricing mode is left as it is (see
+    /// `upsert_product_with_mode`).
     pub fn upsert_product(&mut self, product: Product) -> CoreResult<ShopSnapshot> {
+        self.upsert_product_with_mode(product, None)
+    }
+
+    /// Saves a product and its parts. `price_mode`: `Some("sum")` prices it as the sum of
+    /// its Prints parts' costs, `Some("fixed")` keeps the price it has as one blanket price,
+    /// `None` leaves the mode alone. In Sum mode `price_cents` is rewritten from the parts.
+    pub fn upsert_product_with_mode(
+        &mut self,
+        product: Product,
+        price_mode: Option<&str>,
+    ) -> CoreResult<ShopSnapshot> {
+        let new_mode = part_cost::parse_price_mode(price_mode)?;
         let tx = self.conn.transaction()?;
+        // An upsert (not INSERT OR REPLACE) so columns the editor doesn't send, like
+        // `price_mode`, survive a save.
         tx.execute(
-            "INSERT OR REPLACE INTO products (id, name, sku, price_cents, packed_weight_oz, default_box_name, box_cost_cents, supports_custom_text)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO products (id, name, sku, price_cents, packed_weight_oz, default_box_name, box_cost_cents, supports_custom_text)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                sku = excluded.sku,
+                price_cents = excluded.price_cents,
+                packed_weight_oz = excluded.packed_weight_oz,
+                default_box_name = excluded.default_box_name,
+                box_cost_cents = excluded.box_cost_cents,
+                supports_custom_text = excluded.supports_custom_text",
             params![
                 product.id,
                 product.name,
@@ -1355,6 +1381,10 @@ impl ShopLedger {
                 )?;
             }
         }
+        if let Some(mode) = new_mode {
+            part_cost::set_price_mode_tx(&tx, &product.id, mode)?;
+        }
+        part_cost::refresh_sum_price_tx(&tx, &product.id)?;
         // A role change (Prints -> Color only / Thumbnail only) stops new units. Only
         // never-started (Queued) units are removed, and each removal is logged to Flow.
         Self::prune_unprinted_queued_units(&tx, "FarmPrint", "Product Editor · Part role")?;
@@ -1392,6 +1422,7 @@ impl ShopLedger {
                 next_order
             ],
         )?;
+        part_cost::refresh_sum_price_tx(&self.conn, &input.product_id)?;
         self.snapshot()
     }
 

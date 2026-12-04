@@ -17,6 +17,10 @@ export function renderPartTileCamera(opts: {
   camera?: CameraState | null;
   size: number;
   hex?: string;
+  /** Painted faces (RGBA per source triangle). */
+  tint?: Uint8Array | null;
+  /** Only the painted faces, clear elsewhere (the part's paint overlay). */
+  paintOnly?: boolean;
 }): string {
   const { positions, indices, size } = opts;
   if (!positions || positions.length < 9 || !indices || indices.length < 3) return "";
@@ -31,8 +35,8 @@ export function renderPartTileCamera(opts: {
   const bounds = boundsOfParts([{ visible: true, meshPositions: positions }]);
   projectScene(
     ctx, size, size, cloneCamera(opts.camera || defaultCamera()),
-    [{ id: "part", hex: opts.hex || "#FFFFFF", positions, indices, selected: false }],
-    "standard", PART_TILE_LIGHTS.key, PART_TILE_LIGHTS.fill, PART_TILE_LIGHTS.ambient, bounds, ss
+    [{ id: "part", hex: opts.hex || "#FFFFFF", positions, indices, selected: false, tint: opts.tint }],
+    "standard", PART_TILE_LIGHTS.key, PART_TILE_LIGHTS.fill, PART_TILE_LIGHTS.ambient, bounds, ss, !!opts.paintOnly
   );
   const out = document.createElement("canvas");
   out.width = size;
@@ -57,7 +61,10 @@ export function PartOrbitThumb({
   camera,
   onCameraChange,
   partName,
+  tint,
 }: {
+  /** Painted faces, drawn on the tile like in the main viewport. */
+  tint?: Uint8Array | null;
   /** Used in the tile's accessible label. */
   partName?: string;
   positions: number[];
@@ -88,6 +95,8 @@ export function PartOrbitThumb({
     onCamRef.current?.(cam);
   };
   const schedulePaintRef = useRef<() => void>(() => {});
+  const tintRef = useRef(tint);
+  tintRef.current = tint;
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -108,7 +117,7 @@ export function PartOrbitThumb({
         width,
         height,
         camRef.current,
-        [{ id: "part", hex: color, positions, indices, selected: false }],
+        [{ id: "part", hex: color, positions, indices, selected: false, tint: tintRef.current }],
         "standard",
         900,
         350,
@@ -158,7 +167,7 @@ export function PartOrbitThumb({
   }, [positions, indices, color]);
   // A camera restored from outside only needs a repaint (camRef was updated above), not a
   // rebind of every listener, so this stays out of the effect above.
-  useEffect(() => { schedulePaintRef.current(); }, [cameraKey]);
+  useEffect(() => { schedulePaintRef.current(); }, [cameraKey, tint]);
 
   return (
     <canvas

@@ -43,6 +43,9 @@ export interface Product {
   box_cost_cents: number;
   supports_custom_text: boolean;
   parts: CatalogPart[];
+  /** "sum" = price is the sum of the Prints parts' costs; missing or "fixed" = one blanket
+   *  price. Filled in from the snapshot's `price_modes`; sent back on save. */
+  price_mode?: "fixed" | "sum";
 }
 
 export interface PartUnit {

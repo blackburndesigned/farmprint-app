@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -748,6 +749,10 @@ pub struct ShopSnapshot {
     pub orders: Vec<Order>,
     pub overstock: Vec<OverstockItem>,
     pub flow_events: Vec<FlowEvent>,
+    /// Products priced as the sum of their Prints parts' costs: product id -> `"sum"`.
+    /// Products not listed are Fixed (one blanket price). Additive field (2026-12-04).
+    #[serde(default)]
+    pub price_modes: HashMap<String, String>,
 }
 
 /// What still uses a filament swatch (see `ShopLedger::filament_usage`).

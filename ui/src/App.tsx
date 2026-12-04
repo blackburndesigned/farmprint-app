@@ -7,7 +7,8 @@ import { isTauri } from "@tauri-apps/api/core";
 import { invoke, setKnownSnapshot } from "./tauriInvoke";
 import { assignPartStems, buildEditorJson, loadProductEditorDraft, meshToStlBase64 } from "./productEditorSource";
 import { UpdateBanner } from "./updater";
-import { forgetCatalogProduct, registerCatalogProducts, registerCustomNeutralPartPng, registerProductComposite, registerProductLayers } from "./partThumbnails";
+import { forgetCatalogProduct, registerCatalogProducts, registerCustomNeutralPartPng, registerPartPaintOverlay, registerProductComposite, registerProductLayers } from "./partThumbnails";
+import { buildPartPaintJson } from "./components/studio/faceRegions";
 import { FALLBACK_SNAPSHOT } from "./mockData";
 import {
   FlowEvent,
@@ -338,10 +339,14 @@ export default function App() {
     for (const pt of payload.parts) {
       const picture = pt.neutralThumbnailDataUrl || pt.bakedThumbnailDataUrl;
       if (picture) {
+        // Painted faces go over the neutral picture (the colored fallback already has them).
+        const overlay = pt.neutralThumbnailDataUrl && pt.paintThumbnailDataUrl ? pt.paintThumbnailDataUrl : "";
         registerCustomNeutralPartPng(`${payload.id}::${pt.id}`, picture);
+        registerPartPaintOverlay(`${payload.id}::${pt.id}`, overlay);
         // Name key only when the name is unique; a duplicate name can't pick one picture.
         if (payload.parts.filter((o) => o.partName === pt.partName).length === 1) {
           registerCustomNeutralPartPng(`${payload.id}::${pt.partName}`, picture);
+          registerPartPaintOverlay(`${payload.id}::${pt.partName}`, overlay);
         }
       }
     }
@@ -365,13 +370,31 @@ export default function App() {
       name: l.partName,
       compositeZ: l.compositeZ,
       dataUrl: l.dataUrl,
+      paintDataUrl: l.paintDataUrl || "",
     }));
     if (layers.length) {
       registerProductLayers(
         payload.id,
-        layers.map(({ dataUrl, ...rest }) => ({ ...rest, file: dataUrl }))
+        layers.map(({ dataUrl, paintDataUrl, ...rest }) => ({ ...rest, file: dataUrl, paintFile: paintDataUrl }))
       );
     }
+    // Painted faces (pictures only): the strokes, plus overlay pictures beside the neutral ones.
+    const partPaintJson = buildPartPaintJson(payload.parts);
+    const paintedTiles = partPaintJson
+      ? payload.parts.filter((pt) => pt.meshIndices.length > 0 && pt.paintThumbnailDataUrl?.startsWith("data:"))
+      : [];
+    // <stem>_paint, unless a part or layer already uses that file name.
+    const takenStems = new Set([...payload.parts.map((pt) => stemOf(pt).toLowerCase()), ...layers.map((l) => l.imageStem.toLowerCase())]);
+    const paintStemFor = (base: string) => {
+      let stem = `${base}_paint`;
+      for (let n = 2; takenStems.has(stem.toLowerCase()); n++) stem = `${base}_paint_${n}`;
+      takenStems.add(stem.toLowerCase());
+      return stem;
+    };
+    const partPaintStems: Record<string, string> = {};
+    for (const pt of paintedTiles) partPaintStems[stemOf(pt)] = paintStemFor(stemOf(pt));
+    const layerPaintStems = new Map<string, string>();
+    if (partPaintJson) for (const l of layers) if (l.paintDataUrl) layerPaintStems.set(l.imageStem, paintStemFor(l.imageStem));
     let pictureError = null as string | null;
     await invoke("save_product_thumbnail", {
       product_id: payload.id,
@@ -389,7 +412,13 @@ export default function App() {
           };
         }),
         ...layers.map((l) => ({ stem: l.imageStem, png_data_url: l.dataUrl })),
+        ...paintedTiles.map((pt) => ({ stem: partPaintStems[stemOf(pt)], png_data_url: pt.paintThumbnailDataUrl })),
+        ...layers
+          .filter((l) => layerPaintStems.has(l.imageStem))
+          .map((l) => ({ stem: layerPaintStems.get(l.imageStem), png_data_url: l.paintDataUrl })),
       ],
+      // Always sent: "" removes an old paint file and old overlay pictures.
+      part_paint_json: partPaintJson,
       // Each part tile's camera, so reopening the editor restores the part pictures' views.
       part_icon_cameras_json: (() => {
         const cams: Record<string, unknown> = {};
@@ -399,10 +428,14 @@ export default function App() {
         return JSON.stringify({ version: 1, part_icon_cameras: cams });
       })(),
       editor_json: buildEditorJson(payload),
-      layers_json: layers.length
+      layers_json: layers.length || paintedTiles.length
         ? JSON.stringify({
             version: 1,
-            layers: layers.map(({ dataUrl: _dataUrl, ...rest }) => rest),
+            layers: layers.map(({ dataUrl: _dataUrl, paintDataUrl, ...rest }) => ({
+              ...rest,
+              ...(paintDataUrl && layerPaintStems.has(rest.imageStem) ? { paintImageStem: layerPaintStems.get(rest.imageStem) } : {}),
+            })),
+            ...(paintedTiles.length ? { partPaintStems } : {}),
           })
         : "",
     }).catch((e) => {
@@ -415,6 +448,8 @@ export default function App() {
       name: payload.name,
       sku: payload.sku,
       price_cents: Math.round(payload.basePriceUsd * 100),
+      // "sum": the backend sets price_cents from the Prints parts' costs when it saves.
+      price_mode: payload.priceMode === "sum" ? "sum" : "fixed",
       packed_weight_oz: 4.5,
       default_box_name: `${payload.shippingBox} Box`,
       box_cost_cents:
@@ -433,7 +468,8 @@ export default function App() {
         default_filament_id: filamentFor(pt.defaultColorName, pt.defaultColorHex),
         grams: pt.grams,
         print_minutes: pt.printMinutes,
-        unit_cost: 0,
+        // Blank in the editor = 0 = not set.
+        unit_cost: pt.unitCost && pt.unitCost > 0 ? pt.unitCost : 0,
         // Points at the picture saved under catalog/<productId>/parts/ by save_product_thumbnail.
         mesh_file: `${stemOf(pt)}.png`,
         sort_order: idx,
@@ -1020,6 +1056,7 @@ export default function App() {
             snapshot={snapshot}
             editOrder={editingOrder}
             onClose={() => { setShowNewOrderModal(false); setEditOrderId(null); }}
+            onSnapshot={setSnapshot}
             onCreated={(snap, msg) => {
               setSnapshot(snap);
               setShowNewOrderModal(false);
@@ -1032,7 +1069,7 @@ export default function App() {
               for (const it of items) {
                 if (!it.orderLineId) continue;
                 try {
-                  await saveOrderLineThumb(it.orderId, it.orderLineId, it.productId, it.thumbnail, it.source ?? "new_order");
+                  await saveOrderLineThumb(it.orderId, it.orderLineId, it.productId, it.thumbnail, it.source ?? "new_order", it.paintJson);
                 } catch {
                   failed += 1;
                 }

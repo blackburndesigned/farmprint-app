@@ -50,6 +50,8 @@ export interface DrawPart {
   positions: number[];
   indices: number[];
   selected: boolean;
+  /** Painted faces (RGBA per source triangle). Pictures only. */
+  tint?: Uint8Array | null;
 }
 
 export function projectScene(
@@ -63,23 +65,27 @@ export function projectScene(
   fillIntensity: number,
   ambientIntensity: number,
   bounds: Bounds | null,
-  pixelScale = 1
+  pixelScale = 1,
+  /** Only the painted faces (paint overlay bakes). Nothing is drawn without WebGL. */
+  paintOnly = false
 ) {
   const glCanvas = renderViewportGL({
     width: Math.max(1, Math.round(width * pixelScale)),
     height: Math.max(1, Math.round(height * pixelScale)),
     camera,
     bounds,
-    parts: parts.map((p) => ({ hex: p.hex, positions: p.positions, indices: p.indices, selected: p.selected })),
+    parts: parts.map((p) => ({ hex: p.hex, positions: p.positions, indices: p.indices, selected: p.selected, tint: p.tint })),
     shading,
     keyIntensity,
     fillIntensity,
     ambientIntensity,
+    paintOnly,
   });
   if (glCanvas) {
     ctx.drawImage(glCanvas, 0, 0, width, height);
     return;
   }
+  if (paintOnly) return;
   projectScene2D(ctx, width, height, camera, parts, shading, keyIntensity, fillIntensity, ambientIntensity, bounds);
 }
 
@@ -208,18 +214,9 @@ export function drawGuides(ctx: CanvasRenderingContext2D, width: number, height:
   ctx.restore();
 }
 
-/** Ray-picks the nearest visible part under a canvas point, using the same camera math as
- *  renderViewportGL (bounding-sphere fit, 32° vertical FOV). Returns the part id or null. */
-export function pickPartAt(opts: {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-  camera: CameraState;
-  bounds: Bounds | null;
-  parts: Array<{ id: string; positions: ArrayLike<number>; indices: ArrayLike<number> }>;
-}): string | null {
-  const { x, y, width, height, camera, bounds } = opts;
+/** Eye and ray direction through a canvas point, with renderViewportGL's camera math
+ *  (bounding-sphere fit, 32° vertical FOV). */
+export function viewRay(x: number, y: number, width: number, height: number, camera: CameraState, bounds: Bounds | null): { eye: Vec3; dir: Vec3 } | null {
   if (!bounds || width < 1 || height < 1) return null;
   const aspect = width / Math.max(1, height);
   const halfV = (32 * Math.PI) / 360;
@@ -240,36 +237,64 @@ export function pickPartAt(opts: {
     basis.right[1] * nx + basis.up[1] * ny - f[1],
     basis.right[2] * nx + basis.up[2] * ny - f[2],
   ]);
-  let best = Infinity;
-  let bestId: string | null = null;
+  return { eye, dir };
+}
+
+/** Distance along the ray to source triangle `k` (Möller–Trumbore, double-sided), or -1. */
+export function rayTriangle(eye: Vec3, dir: Vec3, pos: ArrayLike<number>, ind: ArrayLike<number>, k: number): number {
+  const a = ind[k * 3] * 3, b = ind[k * 3 + 1] * 3, c = ind[k * 3 + 2] * 3;
+  if (c + 2 >= pos.length || a + 2 >= pos.length || b + 2 >= pos.length) return -1;
+  const e1x = pos[b] - pos[a], e1y = pos[b + 1] - pos[a + 1], e1z = pos[b + 2] - pos[a + 2];
+  const e2x = pos[c] - pos[a], e2y = pos[c + 1] - pos[a + 1], e2z = pos[c + 2] - pos[a + 2];
+  const px = dir[1] * e2z - dir[2] * e2y, py = dir[2] * e2x - dir[0] * e2z, pz = dir[0] * e2y - dir[1] * e2x;
+  const det = e1x * px + e1y * py + e1z * pz;
+  if (Math.abs(det) < 1e-12) return -1;
+  const inv = 1 / det;
+  const tx = eye[0] - pos[a], ty = eye[1] - pos[a + 1], tz = eye[2] - pos[a + 2];
+  const u = (tx * px + ty * py + tz * pz) * inv;
+  if (u < 0 || u > 1) return -1;
+  const qx = ty * e1z - tz * e1y, qy = tz * e1x - tx * e1z, qz = tx * e1y - ty * e1x;
+  const v = (dir[0] * qx + dir[1] * qy + dir[2] * qz) * inv;
+  if (v < 0 || u + v > 1) return -1;
+  const dist = (e2x * qx + e2y * qy + e2z * qz) * inv;
+  return dist > 1e-6 ? dist : -1;
+}
+
+/** Ray-picks the nearest triangle under a canvas point: part id, source triangle, distance. */
+export function pickTriangleAt(opts: {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  camera: CameraState;
+  bounds: Bounds | null;
+  parts: Array<{ id: string; positions: ArrayLike<number>; indices: ArrayLike<number> }>;
+}): { id: string; tri: number; dist: number } | null {
+  const ray = viewRay(opts.x, opts.y, opts.width, opts.height, opts.camera, opts.bounds);
+  if (!ray) return null;
+  let best: { id: string; tri: number; dist: number } | null = null;
   for (const part of opts.parts) {
-    const pos = part.positions;
-    const ind = part.indices;
-    const n = Math.floor(ind.length / 3);
+    const n = Math.floor(part.indices.length / 3);
     for (let k = 0; k < n; k++) {
-      const a = ind[k * 3] * 3, b = ind[k * 3 + 1] * 3, c = ind[k * 3 + 2] * 3;
-      if (c + 2 >= pos.length || a + 2 >= pos.length || b + 2 >= pos.length) continue;
-      // Möller–Trumbore, double-sided.
-      const e1x = pos[b] - pos[a], e1y = pos[b + 1] - pos[a + 1], e1z = pos[b + 2] - pos[a + 2];
-      const e2x = pos[c] - pos[a], e2y = pos[c + 1] - pos[a + 1], e2z = pos[c + 2] - pos[a + 2];
-      const px = dir[1] * e2z - dir[2] * e2y, py = dir[2] * e2x - dir[0] * e2z, pz = dir[0] * e2y - dir[1] * e2x;
-      const det = e1x * px + e1y * py + e1z * pz;
-      if (Math.abs(det) < 1e-12) continue;
-      const inv = 1 / det;
-      const tx = eye[0] - pos[a], ty = eye[1] - pos[a + 1], tz = eye[2] - pos[a + 2];
-      const u = (tx * px + ty * py + tz * pz) * inv;
-      if (u < 0 || u > 1) continue;
-      const qx = ty * e1z - tz * e1y, qy = tz * e1x - tx * e1z, qz = tx * e1y - ty * e1x;
-      const v = (dir[0] * qx + dir[1] * qy + dir[2] * qz) * inv;
-      if (v < 0 || u + v > 1) continue;
-      const dist = (e2x * qx + e2y * qy + e2z * qz) * inv;
-      if (dist > 1e-6 && dist < best) {
-        best = dist;
-        bestId = part.id;
-      }
+      const dist = rayTriangle(ray.eye, ray.dir, part.positions, part.indices, k);
+      if (dist > 0 && (!best || dist < best.dist)) best = { id: part.id, tri: k, dist };
     }
   }
-  return bestId;
+  return best;
+}
+
+/** Ray-picks the nearest visible part under a canvas point, using the same camera math as
+ *  renderViewportGL (bounding-sphere fit, 32° vertical FOV). Returns the part id or null. */
+export function pickPartAt(opts: {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  camera: CameraState;
+  bounds: Bounds | null;
+  parts: Array<{ id: string; positions: ArrayLike<number>; indices: ArrayLike<number> }>;
+}): string | null {
+  return pickTriangleAt(opts)?.id ?? null;
 }
 
 /** Resolves after the next paint, so long work split across awaits lets the window update. */
