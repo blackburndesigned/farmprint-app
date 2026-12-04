@@ -30,6 +30,8 @@ import { cameraFromJson, isVec3, modelCache, modelGeneration, subscribeModelGene
 import { buildInscriptionPreviewMesh, inscriptionFromSaved } from "../inscriptionPreview";
 import { type PaintStroke, replayPaint } from "./studio/faceRegions";
 import { useFacePaint, type PaintablePart } from "./studio/FacePaint";
+import { Paintbrush } from "lucide-react";
+import { Icon } from "../icons";
 import { type LinePaint, linePaintFromJson, linePaintFromProduct, linePaintJson } from "../orderPaint";
 
 // ---------------------------------------------------------------------------------------
@@ -641,6 +643,7 @@ export const OrderViewport3D = forwardRef<OrderViewport3DHandle, OrderViewport3D
         manipulate={painting && canPaint ? "paint" : "model"}
         onManipulate={() => {}}
         paintTools={canPaint ? facePaint.paintTools : undefined}
+        paintPanelTop={PAINT_BUTTON_TOP + PAINT_BUTTON_HEIGHT + 8}
         onShowGrid={() => {}}
         onBackdrop={() => {}}
         onShading={() => {}}
@@ -665,20 +668,38 @@ export const OrderViewport3D = forwardRef<OrderViewport3DHandle, OrderViewport3D
         emptyMessage="This product has no 3D model yet. Re-import it in the Product Editor to view it in 3D."
       />
       {canPaint && (
+        // Top-left, like the view controls at the top-right; the Paint panel opens below it.
         <button
           type="button"
-          className={painting ? "fp-btn fp-btn-sm fp-btn-primary" : "fp-btn fp-btn-sm"}
           aria-pressed={painting}
           title={painting ? "Stop painting (clicks pick a part's filament again)" : "Paint faces for this order's picture"}
           onClick={() => setPainting((v) => !v)}
-          style={{ position: "absolute", left: 10, bottom: 10, zIndex: 3 }}
+          onPointerDown={(e) => e.stopPropagation()}
+          style={paintButtonStyle(painting)}
         >
-          {painting ? "Painting" : "Paint"}
+          <Icon icon={Paintbrush} size={15} />
+          <span>Paint</span>
         </button>
       )}
     </div>
   );
 });
+
+const PAINT_BUTTON_TOP = 10;
+const PAINT_BUTTON_HEIGHT = 32;
+
+/** Solid, shadowed button (same family as the view controls); accent color while painting. */
+function paintButtonStyle(on: boolean): React.CSSProperties {
+  return {
+    position: "absolute", left: 10, top: PAINT_BUTTON_TOP, zIndex: 3, height: PAINT_BUTTON_HEIGHT,
+    display: "flex", alignItems: "center", gap: 6, padding: "0 12px", borderRadius: 8, cursor: "pointer",
+    font: "600 13px -apple-system, BlinkMacSystemFont, sans-serif",
+    border: on ? "1px solid #0a84ff" : "1px solid color-mix(in srgb, canvastext 16%, transparent)",
+    background: on ? "#0a84ff" : "canvas",
+    color: on ? "white" : "canvastext",
+    boxShadow: "0 1px 4px rgba(0,0,0,0.25)",
+  };
+}
 
 // ---------------------------------------------------------------------------------------
 // Re-pose (order details)

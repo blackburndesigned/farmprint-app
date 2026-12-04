@@ -476,7 +476,7 @@ export const ThumbnailViewport = forwardRef<ThumbnailViewportHandle, ThumbnailVi
           style={{ width: "100%", height: "100%", display: "block", touchAction: "none", cursor: "grab", outline: "none" }}
         />
         {props.manipulate === "paint" && props.paintTools?.panel && (
-          <div style={{ position: "absolute", top: 10, left: 10, zIndex: 2, maxHeight: "calc(100% - 70px)", overflow: "auto" }}>
+          <div style={{ position: "absolute", top: props.paintPanelTop ?? 10, left: 10, zIndex: 2, maxHeight: `calc(100% - ${(props.paintPanelTop ?? 10) + 60}px)`, overflow: "auto" }}>
             {props.paintTools.panel}
           </div>
         )}
