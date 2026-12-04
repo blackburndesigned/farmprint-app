@@ -117,6 +117,8 @@ export interface ThumbnailViewportProps {
   emptyMessage?: string;
   /** Face painting (Product Editor picture step). Adds Paint to the Model | Light toggle. */
   paintTools?: PaintTools;
+  /** Top offset of the Paint panel in px (default 10); room for a Paint button above it. */
+  paintPanelTop?: number;
 }
 
 export const PRESETS: FramingPreset[] = ["threeQuarter", "front", "top"];
