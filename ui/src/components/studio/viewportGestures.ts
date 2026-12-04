@@ -11,6 +11,13 @@ interface GestureHost {
   onSettled: () => void;
   redraw: () => void;
   onTap?: (event?: PointerEvent) => void;
+  /**
+   * Paint brush: called on a primary-button press; returning true makes this press a brush
+   * stroke (brushMove on every move, brushEnd on release) instead of an orbit or pan.
+   */
+  brushStart?: (event: PointerEvent) => boolean;
+  brushMove?: (event: PointerEvent) => void;
+  brushEnd?: (event?: PointerEvent) => void;
   /** Keyboard "0" / overlay reset. */
   onReset?: () => void;
 }
@@ -105,6 +112,7 @@ export function bindViewportGestures(canvas: HTMLCanvasElement, host: GestureHos
   } | null = null;
   let settleTimer = 0;
   let gesturing = false;
+  let brushing = false;
   let gestureBase: { zoom: number; up: Vec3; key: number; fill: number; ambient: number } | null = null;
   // Touch: every active touch pointer. Two fingers = pan (centroid) + pinch (spread).
   const touches = new Map<number, { x: number; y: number }>();
@@ -137,6 +145,12 @@ export function bindViewportGestures(canvas: HTMLCanvasElement, host: GestureHos
         host.setInteracting(true);
         return;
       }
+    }
+    if (event.button === 0 && !event.altKey && event.pointerType !== "touch" && host.brushStart?.(event)) {
+      brushing = true;
+      drag = null;
+      try { canvas.setPointerCapture(event.pointerId); } catch { /* ignore */ }
+      return;
     }
     const pan = event.button === 1 || event.button === 2 || event.shiftKey;
     drag = {
@@ -177,6 +191,7 @@ export function bindViewportGestures(canvas: HTMLCanvasElement, host: GestureHos
         return;
       }
     }
+    if (brushing) { host.brushMove?.(event); return; }
     if (!drag) return;
     if (Math.hypot(event.clientX - drag.x, event.clientY - drag.y) > 3) drag.moved = true;
     const camera = host.camera();
@@ -211,6 +226,11 @@ export function bindViewportGestures(canvas: HTMLCanvasElement, host: GestureHos
         }
         return;
       }
+    }
+    if (brushing) {
+      brushing = false;
+      host.brushEnd?.(event);
+      return;
     }
     if (!drag) return;
     const tapped = !drag.moved && drag.button === 0;

@@ -51,6 +51,8 @@ export interface PaintHit {
   point: Vec3;
   /** Unit normal of the triangle. */
   normal: Vec3;
+  /** Camera ray direction through the pointer (Brush skips faces turned away from it). */
+  viewDir?: Vec3;
 }
 
 export interface PaintTools {
@@ -60,6 +62,15 @@ export interface PaintTools {
   onTap: (hit: PaintHit | null, mods: { shiftKey: boolean; metaKey: boolean; ctrlKey: boolean }) => void;
   /** Drawn in the viewport's top-left corner while Paint mode is on. */
   panel?: ReactNode;
+  /**
+   * Brush tool: a left drag that starts on the model paints instead of rotating (drag from the
+   * background, ⌥-drag, right-drag or Shift-drag off the model still move the camera).
+   */
+  brush?: {
+    /** Brush radius in model millimetres (drawn as the cursor ring). */
+    radiusMm: number;
+    onStroke: (phase: "start" | "move" | "end", hit: PaintHit | null, mods: { shiftKey: boolean }) => void;
+  };
 }
 
 export type ViewportBackdrop = "default" | "checker" | "dark" | "midGray" | "light";
