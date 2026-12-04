@@ -158,7 +158,7 @@ export const ThumbnailViewport = forwardRef<ThumbnailViewportHandle, ThumbnailVi
             positions: part.meshPositions || [],
             indices: part.meshIndices || [],
             selected: false,
-            tint: paint === "none" ? null : part.paintTint,
+            tint: paint === "none" ? null : part.pictureTint !== undefined ? part.pictureTint : part.paintTint,
           }));
         const lights = intensityRef.current;
         projectScene(
@@ -188,7 +188,7 @@ export const ThumbnailViewport = forwardRef<ThumbnailViewportHandle, ThumbnailVi
       if (!solo) return { dataUrl: "" };
       const part = propsRef.current.parts.find((p) => p.id === partId);
       // Painted faces of this part alone, same camera and lights, in their paint colors.
-      const paintSolo = part?.paintTint ? renderSquareCanvas(size, partId, "#FFFFFF", undefined, "only") : null;
+      const paintSolo = (part?.pictureTint !== undefined ? part.pictureTint : part?.paintTint) ? renderSquareCanvas(size, partId, "#FFFFFF", undefined, "only") : null;
       if (!allBlack) return { dataUrl: solo.toDataURL("image/png"), paintDataUrl: paintSolo?.toDataURL("image/png") };
       const lit = renderSquareCanvas(size, undefined, undefined, (id) => (id === partId ? "#FFFFFF" : "#000000"), "none");
       const lctx = lit?.getContext("2d");

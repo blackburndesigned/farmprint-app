@@ -28,7 +28,9 @@ import { isPictureOnlyCatalogPart } from "../previewColors";
 import type { FilamentSwatch, Product } from "../types";
 import { cameraFromJson, isVec3, modelCache, modelGeneration, subscribeModelGeneration } from "./orderModelCache";
 import { buildInscriptionPreviewMesh, inscriptionFromSaved } from "../inscriptionPreview";
-import { replayPaint } from "./studio/faceRegions";
+import { type PaintStroke, replayPaint } from "./studio/faceRegions";
+import { useFacePaint, type PaintablePart } from "./studio/FacePaint";
+import { type LinePaint, linePaintFromJson, linePaintFromProduct, linePaintJson } from "../orderPaint";
 
 // ---------------------------------------------------------------------------------------
 // Types saved per order line (local app data only)
@@ -67,7 +69,16 @@ interface OrderModelPart {
   defaultHex: string;
   /** Painted faces from the Product Editor (fixed colors, whatever filament the order uses). */
   paintTint?: Uint8Array | null;
+  /** The product's strokes (cached with the model: read-only, copy before editing). */
+  paintStrokes?: PaintStroke[];
 }
+
+/**
+ * Paint for one order line's picture: in-memory strokes (part id → strokes), the line's saved
+ * <line>_paint.json text, or null/undefined for the product's own paint (a line that was never
+ * painted in an order, e.g. a website order or one saved before order paint existed).
+ */
+export type OrderPaintSource = LinePaint | string | null | undefined;
 
 export interface OrderModel {
   productId: string;
@@ -113,6 +124,7 @@ export function loadOrderModel(product: Product, filaments: FilamentSwatch[]): P
         selectable: visible && !!cp && !isPictureOnlyCatalogPart(cp),
         defaultHex: p.defaultColorHex || "#888888",
         paintTint: replayPaint(p.meshPositions || [], p.meshIndices || [], p.paintStrokes),
+        paintStrokes: p.paintStrokes,
       };
     });
     const sl = draft.studioLighting;
@@ -261,14 +273,14 @@ function modelBounds(model: OrderModel): Bounds | null {
 function renderSquare(
   model: OrderModel, camera: CameraState, size: number, hexFor: (id: string) => string, onlyId?: string,
   /** `paint`: draw painted faces (order pictures do; layers and masks don't). */
-  opts: { supersample?: number; paint?: boolean } = {}
+  opts: { supersample?: number; paint?: boolean; tints?: Map<string, Uint8Array | null> | null } = {}
 ): HTMLCanvasElement | null {
   // The GL context is multisampled; extra supersampling only pays off for large pictures.
   const ss = opts.supersample ?? (size <= 1024 ? 2 : 1);
   const px = Math.round(size * ss);
   const parts = drawable(model)
     .filter((p) => !onlyId || p.id === onlyId)
-    .map((p) => ({ hex: hexFor(p.id), positions: p.positions, indices: p.indices, selected: false, tint: opts.paint ? p.paintTint : null }));
+    .map((p) => ({ hex: hexFor(p.id), positions: p.positions, indices: p.indices, selected: false, tint: opts.paint ? (opts.tints ? opts.tints.get(p.id) ?? null : p.paintTint) : null }));
   const gl = renderViewportGL({
     width: px, height: px, camera: fitted(camera), bounds: modelBounds(model), parts,
     shading: "standard", keyIntensity: model.lights.key, fillIntensity: model.lights.fill, ambientIntensity: model.lights.ambient,
@@ -317,6 +329,34 @@ function renderLayers(model: OrderModel, camera: CameraState, size: number) {
   return out;
 }
 
+function paintMeshParts(model: OrderModel) {
+  return model.parts.map((p) => ({ id: p.id, meshPositions: p.positions, meshIndices: p.indices }));
+}
+
+/** A line's paint as strokes (a copy of the product's when the line has none of its own). */
+export function resolveOrderPaint(model: OrderModel, source: OrderPaintSource): LinePaint {
+  if (typeof source === "string") return source ? linePaintFromJson(source, paintMeshParts(model)).paint : {};
+  if (source) return source;
+  return linePaintFromProduct(model.parts);
+}
+
+/** Per-part tints for a line's paint; null = the product's (already cached on the model). */
+function orderPaintTints(model: OrderModel, source: OrderPaintSource): Map<string, Uint8Array | null> | null {
+  if (source == null) return null;
+  const paint = resolveOrderPaint(model, source);
+  return new Map(model.parts.map((p) => [p.id, replayPaint(p.positions, p.indices, paint[p.id])]));
+}
+
+/**
+ * The <line>_paint.json text to save with an order line's picture ("" = nothing painted).
+ * A line without paint of its own saves a copy of the product's paint, so later changes to
+ * the product never repaint an existing order. Never written to the product.
+ */
+export async function orderLinePaintJson(product: Product, filaments: FilamentSwatch[], source: OrderPaintSource): Promise<string> {
+  const model = await loadOrderModel(product, filaments);
+  return linePaintJson(paintMeshParts(model), resolveOrderPaint(model, source));
+}
+
 function colorsWithDefaults(model: OrderModel, partColors: Record<string, string>): Record<string, string> {
   const out: Record<string, string> = {};
   for (const p of model.parts) out[p.id] = partColors[p.id] || p.defaultHex;
@@ -334,7 +374,11 @@ export async function renderOrderThumbnail(
   product: Product,
   partColors: Record<string, string>,
   camera?: CameraState | ViewCamera | null,
-  opts: { filaments?: FilamentSwatch[]; size?: number; layers?: boolean; supersample?: number } = {}
+  opts: {
+    filaments?: FilamentSwatch[]; size?: number; layers?: boolean; supersample?: number;
+    /** This line's painted faces (default: the product's). */
+    paint?: OrderPaintSource;
+  } = {}
 ): Promise<OrderThumbnailCapture | null> {
   const model = await loadOrderModel(product, opts.filaments || []);
   if (model.missingMeshes.length || !drawable(model).length) return null;
@@ -342,7 +386,7 @@ export async function renderOrderThumbnail(
   const resolved = resolveCamera(model, camera, product.id);
   const cam = fitted(resolved ? cloneCam(resolved) : model.defaultCamera);
   const colors = colorsWithDefaults(model, partColors);
-  const pic = renderSquare(model, cam, size, (id) => colors[id], undefined, { supersample: opts.supersample, paint: true });
+  const pic = renderSquare(model, cam, size, (id) => colors[id], undefined, { supersample: opts.supersample, paint: true, tints: orderPaintTints(model, opts.paint) });
   if (!pic) return null;
   return {
     pngDataUrl: pic.toDataURL("image/png"),
@@ -390,6 +434,12 @@ export interface OrderViewport3DProps {
    * (editor.json) and are never included in Print! or exported .3mf files.
    */
   inscription?: string | null;
+  /** This line's painted faces (default: the product's). Shown in the view and its pictures. */
+  paint?: OrderPaintSource;
+  /** Turns on the Paint button: painted faces for this line's picture only. */
+  onPaintChange?: (paint: LinePaint) => void;
+  /** Swatches for the Paint panel (the filament library). */
+  paintColors?: Array<{ id: string; name: string; hex: string }>;
 }
 
 export const OrderViewport3D = forwardRef<OrderViewport3DHandle, OrderViewport3DProps>(function OrderViewport3D(props, ref) {
@@ -437,6 +487,41 @@ export const OrderViewport3D = forwardRef<OrderViewport3DHandle, OrderViewport3D
   }, [usable, startCamera]);
 
   const colorKey = model ? model.parts.map((p) => props.partColors[p.id] || p.defaultHex).join(",") : "";
+
+  // ---- Paint (this line's picture only; never the product) ----
+  const [painting, setPainting] = useState(false);
+  const canPaint = !!props.onPaintChange;
+  const linePaint = useMemo(
+    () => (model ? resolveOrderPaint(model, props.paint) : {}),
+    // A string (saved file) is parsed once per model; strokes change identity on each edit.
+    [model, props.paint]
+  );
+  const paintable: PaintablePart[] = useMemo(
+    () => (model?.parts || []).filter((p) => p.visible && p.indices.length >= 3).map((p) => ({
+      id: p.id,
+      partName: p.name,
+      defaultColorHex: props.partColors[p.id] || p.defaultHex,
+      meshPositions: p.positions,
+      meshIndices: p.indices,
+      paintStrokes: linePaint[p.id],
+    })),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [model, linePaint, colorKey]
+  );
+  const paintableRef = useRef(paintable);
+  paintableRef.current = paintable;
+  const facePaint = useFacePaint({
+    parts: paintable,
+    setParts: (update) => {
+      const next = update(paintableRef.current);
+      const out: LinePaint = {};
+      for (const p of next) if (p.paintStrokes?.length) out[p.id] = p.paintStrokes;
+      propsRef.current.onPaintChange?.(out);
+    },
+    active: painting && canPaint,
+    onDone: () => setPainting(false),
+    colorChoices: props.paintColors || [],
+  });
   const inscriptionText = props.inscription ?? "";
   const preview = useMemo(() => {
     if (!model) return null;
@@ -461,7 +546,8 @@ export const OrderViewport3D = forwardRef<OrderViewport3DHandle, OrderViewport3D
       visible: p.visible,
       meshPositions: p.positions,
       meshIndices: p.indices,
-      paintTint: p.paintTint || null,
+      paintTint: facePaint.displayTints.get(p.id) ?? null,
+      pictureTint: facePaint.paintTints.get(p.id) ?? null,
     }));
     if (preview?.mesh) {
       list.push({
@@ -477,7 +563,7 @@ export const OrderViewport3D = forwardRef<OrderViewport3DHandle, OrderViewport3D
     }
     return list;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [model, colorKey, preview]);
+  }, [model, colorKey, preview, facePaint.displayTints, facePaint.paintTints]);
   const pickableIds = useMemo(() => (model?.parts || []).filter((p) => p.selectable).map((p) => p.id), [model]);
   const selectedIds = useMemo(() => props.selectedPartIds || [], [(props.selectedPartIds || []).join("|")]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -540,7 +626,7 @@ export const OrderViewport3D = forwardRef<OrderViewport3DHandle, OrderViewport3D
 
   return (
     <div
-      style={{ width: "100%", height: "100%", display: "flex", minHeight: 0 }}
+      style={{ width: "100%", height: "100%", display: "flex", minHeight: 0, position: "relative" }}
       onPointerUpCapture={scheduleReport}
       onWheelCapture={scheduleReport}
       onKeyUpCapture={scheduleReport}
@@ -552,8 +638,9 @@ export const OrderViewport3D = forwardRef<OrderViewport3DHandle, OrderViewport3D
         backdrop="light"
         showGrid={false}
         shading="standard"
-        manipulate="model"
+        manipulate={painting && canPaint ? "paint" : "model"}
         onManipulate={() => {}}
+        paintTools={canPaint ? facePaint.paintTools : undefined}
         onShowGrid={() => {}}
         onBackdrop={() => {}}
         onShading={() => {}}
@@ -577,6 +664,18 @@ export const OrderViewport3D = forwardRef<OrderViewport3DHandle, OrderViewport3D
         controlsCollapsed
         emptyMessage="This product has no 3D model yet. Re-import it in the Product Editor to view it in 3D."
       />
+      {canPaint && (
+        <button
+          type="button"
+          className={painting ? "fp-btn fp-btn-sm fp-btn-primary" : "fp-btn fp-btn-sm"}
+          aria-pressed={painting}
+          title={painting ? "Stop painting (clicks pick a part's filament again)" : "Paint faces for this order's picture"}
+          onClick={() => setPainting((v) => !v)}
+          style={{ position: "absolute", left: 10, bottom: 10, zIndex: 3 }}
+        >
+          {painting ? "Painting" : "Paint"}
+        </button>
+      )}
     </div>
   );
 });
@@ -592,6 +691,8 @@ export interface OrderRePoseModalProps {
   /** The line's saved order camera, or a website line's raw view_camera; null = product angle. */
   savedCamera?: CameraState | ViewCamera | null;
   title?: string;
+  /** The line's painted faces (kept as they are; Re-pose only turns the model). */
+  paint?: OrderPaintSource;
   onClose: () => void;
   /** New picture + camera for this order line. */
   onSave: (capture: OrderThumbnailCapture) => void | Promise<void>;
@@ -637,7 +738,7 @@ export const OrderRePoseModal: React.FC<OrderRePoseModalProps> = (props) => {
         <div style={{ flex: 1, minHeight: 0, padding: 16, display: "flex", flexDirection: "column", gap: 8 }}>
           <div style={{ flex: 1, minHeight: 0, borderRadius: 12, overflow: "hidden", display: "flex" }}>
             <OrderViewport3D ref={vpRef} product={props.product} filaments={props.filaments} partColors={props.partColors}
-              initialCamera={props.savedCamera ?? null} />
+              initialCamera={props.savedCamera ?? null} paint={props.paint} />
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 11.5, color: "color-mix(in srgb, canvastext 60%, transparent)" }}>
             <span style={{ flex: 1 }}>Drag to turn the model. The picture is saved from this angle.</span>

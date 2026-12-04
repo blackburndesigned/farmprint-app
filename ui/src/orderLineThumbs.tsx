@@ -5,6 +5,7 @@
  * keep their own colors and angle.
  *
  * LOCAL ONLY: stored by the backend under <data>/order_thumbs/<order_id>/<line_id>.png + .json
+ * (+ <line_id>_paint.json: the line's painted faces, pictures only; see orderPaint.ts)
  * (commands save_order_line_thumbnail / load_order_line_thumbnails /
  * delete_order_line_thumbnails; delete_order removes the folder). Never synced to the shop.
  *
@@ -15,7 +16,7 @@ import React, { Suspense, useEffect, useSyncExternalStore } from "react";
 import { invoke } from "./tauriInvoke";
 import type { FilamentSwatch, Order, OrderLine, Product } from "./types";
 import type { CameraState } from "./viewportCamera";
-import type { OrderThumbnailCapture, ViewCamera } from "./components/OrderViewport3D";
+import type { OrderPaintSource, OrderThumbnailCapture, ViewCamera } from "./components/OrderViewport3D";
 import { cameraFromJson } from "./components/orderModelCache";
 import { OrderRePoseModal, renderOrderThumbnail } from "./lazy3D";
 import { useOutlinedSrc } from "./thumbnailOutline";
@@ -31,6 +32,20 @@ export interface SavedOrderLineThumb {
   productId: string | null;
   source: OrderThumbSource | string;
   savedAt: string | null;
+  /** The line's <line>_paint.json text, or null when it has none. */
+  paintJson: string | null;
+  /** Saved by a version with order paint: no paint file then means "nothing painted",
+   *  not "the product's paint" (older pictures). */
+  paintSaved: boolean;
+}
+
+const NO_PAINT: Readonly<Record<string, never>> = Object.freeze({});
+
+/** The paint an order line's picture uses: its own file, none, or (older lines) the product's. */
+export function savedLinePaint(saved: SavedOrderLineThumb | null | undefined): OrderPaintSource {
+  if (!saved) return null;
+  if (saved.paintJson) return saved.paintJson;
+  return saved.paintSaved ? NO_PAINT : null;
 }
 
 type OrderThumbMap = ReadonlyMap<string, SavedOrderLineThumb>;
@@ -62,7 +77,15 @@ function fromBackend(input: unknown): SavedOrderLineThumb | null {
     productId: typeof meta.productId === "string" ? meta.productId : null,
     source: typeof meta.source === "string" ? meta.source : "new_order",
     savedAt: typeof meta.savedAt === "string" ? meta.savedAt : null,
+    paintJson: typeof row.paint_json === "string" && row.paint_json ? row.paint_json : null,
+    paintSaved: meta.paintSaved === true,
   };
+}
+
+/** A line's saved picture if this order's pictures are loaded (undefined = not loaded yet). */
+export function peekOrderLineThumb(orderId: string, orderLineId: string): SavedOrderLineThumb | null | undefined {
+  const map = byOrder.get(orderId);
+  return map ? map.get(orderLineId) ?? null : undefined;
 }
 
 /** Loads one order's saved pictures once (cached; a failed load counts as "none saved"). */
@@ -84,15 +107,22 @@ export function ensureOrderThumbsLoaded(orderId: string): Promise<void> {
   return job;
 }
 
-/** Saves (or overwrites) one order line's picture + camera. */
+/**
+ * Saves (or overwrites) one order line's picture + camera. `paintJson`: the line's painted
+ * faces ("" = none); omitted keeps the line's saved paint (recolor, re-pose). Order paint
+ * goes only to this order's folder, never to the product or the catalog.
+ */
 export async function saveOrderLineThumb(
   orderId: string,
   orderLineId: string,
   productId: string | null,
   capture: OrderThumbnailCapture,
-  source: OrderThumbSource
+  source: OrderThumbSource,
+  paintJson?: string
 ): Promise<void> {
   const savedAt = new Date().toISOString();
+  const prev = byOrder.get(orderId)?.get(orderLineId);
+  const paintSaved = paintJson !== undefined || !!prev?.paintSaved;
   const meta = {
     renderVersion: capture.renderVersion,
     size: capture.size,
@@ -101,11 +131,17 @@ export async function saveOrderLineThumb(
     productId,
     source,
     savedAt,
+    ...(paintSaved ? { paintSaved: true } : {}),
   };
-  await invoke("save_order_line_thumbnail", { orderId, orderLineId, pngDataUrl: capture.pngDataUrl, meta });
+  await invoke("save_order_line_thumbnail", {
+    orderId, orderLineId, pngDataUrl: capture.pngDataUrl, meta,
+    ...(paintJson !== undefined ? { paintJson } : {}),
+  });
   setLine(orderId, {
     orderLineId, pngDataUrl: capture.pngDataUrl, camera: capture.camera, partColors: capture.partColors,
     productId, source, savedAt,
+    paintJson: paintJson !== undefined ? paintJson || null : prev?.paintJson ?? null,
+    paintSaved,
   });
 }
 
@@ -190,7 +226,7 @@ function autoRender(order: Order, line: OrderLine, product: Product, filaments: 
     // Website order with no picture yet: the customer's angle when the shop sent one,
     // else the product's default angle, in the customer's colors.
     queueRender(`${order.id}:${line.id}:website`, async () => {
-      const shot = await renderOrderThumbnail(product, colors, lineViewCamera(line), { filaments, layers: false, supersample: 1 });
+      const shot = await renderOrderThumbnail(product, colors, lineViewCamera(line), { filaments, layers: false, supersample: 1, paint: null });
       if (shot) await saveOrderLineThumb(order.id, line.id, product.id, shot, "website");
     });
     return;
@@ -198,7 +234,8 @@ function autoRender(order: Order, line: OrderLine, product: Product, filaments: 
   // Filament changed after the picture was saved: redraw from the SAME saved angle.
   const sig = Object.entries(colors).sort().map(([k, v]) => `${k}=${hex6(v)}`).join(",");
   queueRender(`${order.id}:${line.id}:recolor:${sig}`, async () => {
-    const shot = await renderOrderThumbnail(product, colors, saved.camera, { filaments, layers: false, supersample: 1 });
+    // Same angle and the line's own painted faces; only the filament colors change.
+    const shot = await renderOrderThumbnail(product, colors, saved.camera, { filaments, layers: false, supersample: 1, paint: savedLinePaint(saved) });
     if (shot) await saveOrderLineThumb(order.id, line.id, product.id, shot, "recolor");
   });
 }
@@ -254,14 +291,17 @@ export const OrderLinePicture: React.FC<{
 }> = ({ order, line, product, filaments, size, fallback, framed, noOutline, fluid = false }) => {
   const saved = useOrderLineThumb(order.id, line.id);
   const stale = !!saved && thumbColorsStale(saved, line);
-  const shown = useOutlinedSrc(saved && !stale ? saved.pngDataUrl : "", framed ? Math.round(size * 0.9) : size, undefined, noOutline);
+  // The fallback (the product composite) can't show this line's own painted faces, so a
+  // painted picture stays up while its recolor is redrawn in the background.
+  const showSaved = !!saved && (!stale || !!saved.paintJson);
+  const shown = useOutlinedSrc(showSaved ? saved!.pngDataUrl : "", framed ? Math.round(size * 0.9) : size, undefined, noOutline);
 
   useEffect(() => {
     if (saved === undefined || !product || !filaments) return;
     if (saved === null ? isWebsiteOrder(order) : stale) autoRender(order, line, product, filaments, saved);
   }, [saved, stale, order, line, product, filaments]);
 
-  if (!saved || stale) return <>{fallback}</>;
+  if (!showSaved) return <>{fallback}</>;
   const img = (
     <img
       src={shown}
@@ -301,6 +341,7 @@ export const OrderLineRePoseModal: React.FC<{
         filaments={filaments}
         partColors={lineUnitColors(line)}
         savedCamera={saved?.camera ?? lineViewCamera(line)}
+        paint={savedLinePaint(saved)}
         title={`Re-pose picture — ${line.product_name} · ${order.customer_name}`}
         onClose={onClose}
         onSave={(capture) => saveOrderLineThumb(order.id, line.id, product.id, capture, "re_pose")}

@@ -4,6 +4,7 @@
  * so the UI tests can run them without a browser.
  */
 import type { FilamentSwatch, Order, OrderLine, Product } from "../types";
+import type { LinePaint } from "../orderPaint";
 
 /** Same rule as fp-core `unit_started`: a unit that left the queue keeps its state. */
 export const unitStarted = (state: string) => state !== "Queued";
@@ -22,6 +23,12 @@ export interface OrderDraftLine {
   customText: string;
   /** Colors the line was loaded with (Edit Order), to send only the parts the user changed. */
   initialFilaments?: Record<string, string>;
+  /**
+   * Painted faces for this line's picture (part id → strokes), set once the user paints in
+   * this window. Absent: a new line uses a copy of the product's paint, a loaded line keeps
+   * its saved paint. Pictures only: never part of the order edit sent to the backend.
+   */
+  paint?: LinePaint;
 }
 
 export const draftQty = (l: { quantityText: string }) => Math.max(1, parseInt(l.quantityText, 10) || 1);

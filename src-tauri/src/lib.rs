@@ -454,7 +454,45 @@ mod print_mesh_tests {
         std::fs::write(parts.join("layer_base_paint.png"), b"\x89PNG overlay").unwrap();
         let after = plate();
         assert_eq!(before, after, "paint must not change the plate bytes");
+
+        // Order paint (one line's picture) changes neither the plate nor the product's files.
+        std::fs::write(root.join("catalog").join(&pid).join("product.png"), b"\x89PNG product").unwrap();
+        let catalog_before = catalog_files(&root.join("catalog"));
+        crate::orderthumbs::save_with_paint(
+            &root,
+            "order-1",
+            "line-order-1-1",
+            b"\x89PNG order picture",
+            r#"{"paintSaved":true}"#,
+            Some(r##"{"version":1,"parts":{"Base":{"strokes":[{"mode":"surface","tolerance":35,"color":"#00FF00","seeds":[{"tri":1,"point":[15,15,0],"normal":[0,0,1]}]}]}}}"##),
+        )
+        .unwrap();
+        assert!(root.join("order_thumbs/order-1/line-order-1-1_paint.json").exists());
+        assert_eq!(before, plate(), "order paint must not change the plate bytes");
+        assert_eq!(
+            catalog_before,
+            catalog_files(&root.join("catalog")),
+            "order paint must never write to the product's catalog files"
+        );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Every file under `dir` with its bytes, sorted by path.
+    fn catalog_files(dir: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else {
+                    out.push((p.clone(), std::fs::read(&p).unwrap()));
+                }
+            }
+        }
+        out.sort();
+        out
     }
 
     #[test]
@@ -1659,7 +1697,12 @@ fn dispatch_invoke_inner(state: &AppState, cmd: &str, args: Value) -> Result<Val
                 return Err("order picture meta must be an object".into());
             }
             let meta_text = serde_json::to_string(&meta).map_err(|e| e.to_string())?;
-            orderthumbs::save(&state.data_dir, order_id, line_id, &png, &meta_text)?;
+            // Painted faces for this line's picture only (never the product's paint or files).
+            let paint_json = args
+                .get("paint_json")
+                .or_else(|| args.get("paintJson"))
+                .and_then(|v| v.as_str());
+            orderthumbs::save_with_paint(&state.data_dir, order_id, line_id, &png, &meta_text, paint_json)?;
             Ok(json!({ "ok": true, "order_id": order_id, "order_line_id": line_id }))
         }
         "load_order_line_thumbnails" => {
@@ -1680,6 +1723,7 @@ fn dispatch_invoke_inner(state: &AppState, cmd: &str, args: Value) -> Result<Val
                         "order_line_id": l.line_id,
                         "png_data_url": format!("data:image/png;base64,{}", orderthumbs::encode_b64(&l.png)),
                         "meta": meta,
+                        "paint_json": l.paint_json,
                     })
                 })
                 .collect();

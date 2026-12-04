@@ -26,11 +26,11 @@ import { useShopSettings } from "../settingsStore";
 import { CatalogPart, FilamentSwatch, Order, Product, ShopSnapshot } from "../types";
 import { PartThumb, ProductCompositeThumb } from "../partThumbnails";
 import { isPictureOnlyCatalogPart, previewColorsForProduct, previewCompositeParts } from "../previewColors";
-import { OrderThumbnailCapture, OrderViewport3D, OrderViewport3DHandle, renderOrderThumbnail } from "../components/OrderViewport3D";
+import { OrderPaintSource, OrderThumbnailCapture, OrderViewport3D, OrderViewport3DHandle, orderLinePaintJson, renderOrderThumbnail } from "../components/OrderViewport3D";
 import type { CameraState } from "../viewportCamera";
 import { Trash2, User } from "lucide-react";
 import { Icon } from "../icons";
-import { lineViewCamera, useOrderLineThumb } from "../orderLineThumbs";
+import { lineViewCamera, peekOrderLineThumb, savedLinePaint, useOrderLineThumb } from "../orderLineThumbs";
 import {
   draftLinesFromOrder,
   draftQty,
@@ -61,6 +61,8 @@ export interface NewOrderLineThumbnail {
   thumbnail: OrderThumbnailCapture;
   /** Why the picture was made (default "new_order"; "recolor" for an edited line). */
   source?: "new_order" | "recolor";
+  /** The line's <line>_paint.json ("" = nothing painted); omitted keeps its saved paint. */
+  paintJson?: string;
 }
 
 /** Swift OrderLogic.maxUnitOrderBurst */
@@ -208,6 +210,8 @@ export const NewOrderSheet: React.FC<{
   // A loaded line that has an inscription keeps the field even if the product's setting
   // changed since, so the text can still be seen and edited.
   const showInscription = !!activeLine && (activeLine.product.supports_custom_text || !!loadedLine?.custom_text);
+
+  const paintColors = useMemo(() => filaments.map((f) => ({ id: f.id, name: f.name, hex: f.hex })), [filaments]);
 
   const hexFor = (line: DraftLine, pt: CatalogPart) =>
     filamentById.get(line.partFilaments[pt.id])?.hex || line.previewHex[pt.id] || "#8E8E93";
@@ -411,12 +415,24 @@ export const NewOrderSheet: React.FC<{
     for (const pt of l.product.parts) out[pt.id] = filamentById.get(map[pt.id])?.hex || l.previewHex[pt.id] || "#8E8E93";
     return out;
   };
+  /** The paint a line's picture uses: painted here, else its saved paint (Edit Order),
+   *  else a copy of the product's. Pictures only; never sent with the order itself. */
+  const paintSourceFor = (l: DraftLine): OrderPaintSource => {
+    if (l.paint) return l.paint;
+    if (l.lineId && editOrder) return savedLinePaint(peekOrderLineThumb(editOrder.id, l.lineId));
+    return null;
+  };
+  /** Paint file text to save with a line's picture; undefined keeps a loaded line's saved paint. */
+  const paintJsonFor = async (l: DraftLine): Promise<string | undefined> => {
+    if (l.lineId && !l.paint) return undefined;
+    try { return await orderLinePaintJson(l.product, filaments, paintSourceFor(l)); } catch { return undefined; }
+  };
   const captureLines = async (): Promise<Array<OrderThumbnailCapture | null>> => {
     const out: Array<OrderThumbnailCapture | null> = [];
     for (const l of draftLines) {
       try {
         const live = l.id === activeLine?.id ? orderViewportRef.current?.capture(1024) ?? null : null;
-        out.push(live ?? await renderOrderThumbnail(l.product, colorsFor(l), lineCamerasRef.current[camKey(l)] ?? null, { filaments }));
+        out.push(live ?? await renderOrderThumbnail(l.product, colorsFor(l), lineCamerasRef.current[camKey(l)] ?? null, { filaments, paint: paintSourceFor(l) }));
       } catch { out.push(null); }
     }
     return out;
@@ -428,14 +444,14 @@ export const NewOrderSheet: React.FC<{
     if (!created) return;
     const used = new Set<string>();
     const items: NewOrderLineThumbnail[] = [];
-    shots.forEach(({ line, shot }, lineIndex) => {
-      if (!shot) return;
+    for (const [lineIndex, { line, shot }] of shots.entries()) {
+      if (!shot) continue;
       const byIndex = created.lines[lineIndex];
       const ol = byIndex && byIndex.product_id === line.product.id && !used.has(byIndex.id)
         ? byIndex : created.lines.find((x) => x.product_id === line.product.id && !used.has(x.id));
       if (ol) used.add(ol.id);
-      items.push({ orderId: created.id, orderLineId: ol?.id ?? null, lineIndex, productId: line.product.id, thumbnail: shot });
-    });
+      items.push({ orderId: created.id, orderLineId: ol?.id ?? null, lineIndex, productId: line.product.id, thumbnail: shot, paintJson: await paintJsonFor(line) });
+    }
     try { if (items.length) await onOrderThumbnails(items); } catch { /* picture is optional; the order exists */ }
   };
 
@@ -443,11 +459,11 @@ export const NewOrderSheet: React.FC<{
   const editedLineShots = async (): Promise<Array<{ line: DraftLine; shot: OrderThumbnailCapture | null }>> => {
     const out: Array<{ line: DraftLine; shot: OrderThumbnailCapture | null }> = [];
     for (const l of draftLines) {
-      const changed = !l.lineId || Object.entries(l.partFilaments).some(([pid, f]) => l.initialFilaments?.[pid] !== f);
+      const changed = !l.lineId || !!l.paint || Object.entries(l.partFilaments).some(([pid, f]) => l.initialFilaments?.[pid] !== f);
       if (!changed) continue;
       try {
         const live = l.id === activeLine?.id ? orderViewportRef.current?.capture(1024) ?? null : null;
-        out.push({ line: l, shot: live ?? await renderOrderThumbnail(l.product, colorsFor(l), lineCamerasRef.current[camKey(l)] ?? null, { filaments }) });
+        out.push({ line: l, shot: live ?? await renderOrderThumbnail(l.product, colorsFor(l), lineCamerasRef.current[camKey(l)] ?? null, { filaments, paint: paintSourceFor(l) }) });
       } catch { out.push({ line: l, shot: null }); }
     }
     return out;
@@ -476,16 +492,19 @@ export const NewOrderSheet: React.FC<{
       const saved = snap.orders.find((o) => o.id === order.id);
       const used = new Set<string>();
       const items: NewOrderLineThumbnail[] = [];
-      shots.forEach(({ line, shot }) => {
-        if (!shot || !saved) return;
+      for (const { line, shot } of shots) {
+        if (!shot || !saved) continue;
         const lineIndex = draftLines.indexOf(line);
         const ol = line.lineId && saved.lines.some((x) => x.id === line.lineId)
           ? saved.lines.find((x) => x.id === line.lineId)
           : saved.lines.find((x) => !before.has(x.id) && !used.has(x.id) && x.product_id === line.product.id);
-        if (!ol) return;
+        if (!ol) continue;
         used.add(ol.id);
-        items.push({ orderId: order.id, orderLineId: ol.id, lineIndex, productId: line.product.id, thumbnail: shot, source: line.lineId ? "recolor" : "new_order" });
-      });
+        items.push({
+          orderId: order.id, orderLineId: ol.id, lineIndex, productId: line.product.id, thumbnail: shot,
+          source: line.lineId ? "recolor" : "new_order", paintJson: await paintJsonFor(line),
+        });
+      }
       try { if (items.length) await onOrderThumbnails(items); } catch { /* pictures are optional */ }
     }
     onCreated(snap, `Saved changes to #${order.order_code}`);
@@ -533,7 +552,7 @@ export const NewOrderSheet: React.FC<{
           const base = snap;
           snap = await createOneFrom(snap, l, map);
           if (onOrderThumbnails) {
-            const shot = await renderOrderThumbnail(l.product, colorsFor(l, map), lineCamerasRef.current[camKey(l)] ?? null, { filaments, layers: false }).catch(() => null);
+            const shot = await renderOrderThumbnail(l.product, colorsFor(l, map), lineCamerasRef.current[camKey(l)] ?? null, { filaments, layers: false, paint: paintSourceFor(l) }).catch(() => null);
             await reportThumbnails(base, snap, [{ line: l, shot }]);
           }
         }
@@ -909,6 +928,9 @@ export const NewOrderSheet: React.FC<{
                 initialCamera={lineCamerasRef.current[camKey(activeLine)] ?? savedCamera ?? null}
                 onCameraChange={(cam) => { lineCamerasRef.current[camKey(activeLine)] = cam; }}
                 inscription={showInscription ? activeLine.customText : undefined}
+                paint={paintSourceFor(activeLine)}
+                onPaintChange={(paint) => updateActive((l) => ({ ...l, paint }))}
+                paintColors={paintColors}
                 fallback={
                   <ProductCompositeThumb productIdOrName={product.id} parts={compositeFor(activeLine)} size={Math.max(430, previewBox - 10)} liveTint
                     inscriptionText={showInscription ? activeLine.customText : null} />

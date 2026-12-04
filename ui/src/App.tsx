@@ -1069,7 +1069,7 @@ export default function App() {
               for (const it of items) {
                 if (!it.orderLineId) continue;
                 try {
-                  await saveOrderLineThumb(it.orderId, it.orderLineId, it.productId, it.thumbnail, it.source ?? "new_order");
+                  await saveOrderLineThumb(it.orderId, it.orderLineId, it.productId, it.thumbnail, it.source ?? "new_order", it.paintJson);
                 } catch {
                   failed += 1;
                 }

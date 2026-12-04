@@ -367,8 +367,10 @@ export const ProductImportModal3D: React.FC<ProductImportModal3DProps> = ({
         meshPositions: p.meshPositions,
         meshIndices: p.meshIndices,
         paintTint: displayTints.get(p.id) || null,
+        // Saved pictures never include Paint mode's selection or hover highlight.
+        pictureTint: facePaint.paintTints.get(p.id) || null,
       })),
-    [parts, displayTints]
+    [parts, displayTints, facePaint.paintTints]
   );
 
   if (!open) return null;

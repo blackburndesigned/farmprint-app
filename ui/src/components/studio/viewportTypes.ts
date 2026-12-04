@@ -37,6 +37,9 @@ export interface StudioPartLayer {
   pickIgnore?: boolean;
   /** Painted faces: RGBA per source triangle (A 255 = painted). Pictures only, never printed. */
   paintTint?: Uint8Array | null;
+  /** Paint for saved pictures and layers when it differs from the live view (Paint mode's
+   *  selection and hover highlight are never baked). Default: `paintTint`. */
+  pictureTint?: Uint8Array | null;
 }
 
 /** The triangle under the pointer in Paint mode. */
