@@ -9,6 +9,8 @@ import { useShopSettings } from "../settingsStore";
 import { parsePriceCents } from "../shopHelpers";
 import { askConfirm, notifyError } from "../uiFeedback";
 import { actorDevice } from "../deviceLabel";
+import { PartCostFields } from "../components/productImport/PartCostFields";
+import { overwriteMessage, planModeSwitch, priceModeOf, sumCostCents, type PriceMode } from "../partCost";
 import { Package } from "lucide-react";
 import { Icon } from "../icons";
 
@@ -449,10 +451,34 @@ const ProductEditorModal: React.FC<{
   const [box, setBox] = useState(origBox);
   const [parts, setParts] = useState<CatalogPart[]>(product.parts);
   const filamentById = new Map(filaments.map((f) => [f.id, f]));
-  const priceCents = parsePriceCents(price);
+  const origMode = priceModeOf(product);
+  const [priceMode, setPriceMode] = useState<PriceMode>(origMode);
+  // Prints parts only: color-only and picture-only parts are left out of the sum.
+  const costedParts = parts.map((p) => ({ prints: p.is_tracked && !p.is_color_only, unitCost: p.unit_cost }));
+  const sumCents = sumCostCents(costedParts);
+  const typedCents = parsePriceCents(price);
+  // In Sum mode the price is the live sum; typed text only matters in One price mode.
+  const priceCents = priceMode === "sum" ? sumCents : typedCents;
+  const changePriceMode = async (next: PriceMode) => {
+    if (next === priceMode) return;
+    const plan = planModeSwitch(priceMode, next, typedCents ?? 0, costedParts);
+    if (plan.action === "confirm") {
+      const ok = await askConfirm({
+        title: "Replace the price you typed?",
+        message: overwriteMessage(plan.replacedCents, plan.sumCents),
+        confirmLabel: "Use sum of part costs",
+        cancelLabel: "Keep my price",
+      });
+      if (!ok) return;
+    } else if (next === "fixed") {
+      setPrice((plan.typedCents / 100).toFixed(2)); // the last computed price is the starting price
+    }
+    setPriceMode(next);
+  };
   const dirty =
     name !== product.name ||
     sku !== product.sku ||
+    priceMode !== origMode ||
     priceCents !== product.price_cents ||
     box !== origBox ||
     JSON.stringify(parts) !== JSON.stringify(product.parts);
@@ -515,7 +541,7 @@ const ProductEditorModal: React.FC<{
         onClick={(e) => e.stopPropagation()}
       >
         <div id="fp-edit-product-title" style={{ fontSize: 18, fontWeight: 800 }}>Edit product</div>
-        <div style={{ display: "grid", gridTemplateColumns: "180px 1fr", gap: 16 }}>
+        <div style={{ display: "grid", gridTemplateColumns: "260px 1fr", gap: 16 }}>
           <ProductCompositeThumb
             productIdOrName={product.id}
             parts={parts.map((pt) => ({
@@ -533,21 +559,40 @@ const ProductEditorModal: React.FC<{
               <label style={{ fontSize: 12 }}>SKU
                 <input value={sku} onChange={(e) => setSku(e.target.value)} style={fieldStyle} />
               </label>
-              <label style={{ fontSize: 12 }}>Price ($)
-                <input
-                  value={price}
-                  inputMode="decimal"
-                  aria-invalid={priceCents === null}
-                  onChange={(e) => setPrice(e.target.value)}
-                  style={{ ...fieldStyle, borderColor: priceCents === null ? "#ff453a" : fieldStyle.border as string }}
-                />
-                {priceCents === null && (
-                  <span style={{ display: "block", marginTop: 3, fontSize: 11.5, color: "#ff8a80" }}>
-                    Enter a price like 12.50.
-                  </span>
-                )}
+              <label style={{ fontSize: 12 }}>Pricing
+                <select value={priceMode} onChange={(e) => void changePriceMode(e.target.value as PriceMode)} style={fieldStyle}>
+                  <option value="fixed">One price</option>
+                  <option value="sum">Sum of part costs</option>
+                </select>
               </label>
             </div>
+            <label style={{ fontSize: 12 }}>Price ($)
+              {priceMode === "sum" ? (
+                <>
+                  <input value={(sumCents / 100).toFixed(2)} readOnly aria-readonly="true" aria-label="Price in dollars, the sum of part costs" style={{ ...fieldStyle, opacity: 0.85 }} />
+                  <span style={{ display: "block", marginTop: 3, fontSize: 11.5, color: "rgba(235,235,245,0.6)" }}>
+                    {sumCents === 0
+                      ? "No Prints part has a cost yet, so the price is $0.00. Enter costs below."
+                      : "Adds up the cost of each Prints part below. Color-only and picture-only parts are left out."}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <input
+                    value={price}
+                    inputMode="decimal"
+                    aria-invalid={typedCents === null}
+                    onChange={(e) => setPrice(e.target.value)}
+                    style={{ ...fieldStyle, borderColor: typedCents === null ? "#ff453a" : fieldStyle.border as string }}
+                  />
+                  {typedCents === null && (
+                    <span style={{ display: "block", marginTop: 3, fontSize: 11.5, color: "#ff8a80" }}>
+                      Enter a price like 12.50.
+                    </span>
+                  )}
+                </>
+              )}
+            </label>
             <label style={{ fontSize: 12 }}>Shipping box
               <select value={box} onChange={(e) => setBox(e.target.value)} style={fieldStyle}>
                 <option value="">No box set</option>
@@ -571,7 +616,8 @@ const ProductEditorModal: React.FC<{
           {parts.map((pt, idx) => {
             const missing = !filamentById.has(pt.default_filament_id);
             return (
-              <div key={pt.id} style={{ display: "grid", gridTemplateColumns: "1.2fr 140px 1fr", gap: 8, alignItems: "center" }}>
+              <div key={pt.id} style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <div style={{ display: "grid", gridTemplateColumns: "1.2fr 140px 1fr", gap: 8, alignItems: "center" }}>
                 <input
                   aria-label="Part name"
                   value={pt.name}
@@ -601,6 +647,19 @@ const ProductEditorModal: React.FC<{
                   ))}
                 </select>
               </div>
+              {pt.is_tracked && !pt.is_color_only && (
+                <div style={{ maxWidth: 360 }}>
+                  <PartCostFields
+                    partName={pt.name}
+                    grams={pt.grams}
+                    unitCost={pt.unit_cost}
+                    costPerKg={filamentById.get(pt.default_filament_id)?.cost_per_kg ?? 0}
+                    onChange={({ grams, unitCost }) => setParts((prev) => prev.map((p, i) => i === idx ? { ...p, grams, unit_cost: unitCost } : p))}
+                    inputStyle={fieldStyle}
+                  />
+                </div>
+              )}
+              </div>
             );
           })}
         </div>
@@ -622,6 +681,7 @@ const ProductEditorModal: React.FC<{
                   name: name.trim() || product.name,
                   sku: sku.trim(),
                   price_cents: priceCents,
+                  price_mode: priceMode,
                   default_box_name: box,
                   parts,
                 });

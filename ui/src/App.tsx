@@ -415,6 +415,8 @@ export default function App() {
       name: payload.name,
       sku: payload.sku,
       price_cents: Math.round(payload.basePriceUsd * 100),
+      // "sum": the backend sets price_cents from the Prints parts' costs when it saves.
+      price_mode: payload.priceMode === "sum" ? "sum" : "fixed",
       packed_weight_oz: 4.5,
       default_box_name: `${payload.shippingBox} Box`,
       box_cost_cents:
@@ -433,7 +435,8 @@ export default function App() {
         default_filament_id: filamentFor(pt.defaultColorName, pt.defaultColorHex),
         grams: pt.grams,
         print_minutes: pt.printMinutes,
-        unit_cost: 0,
+        // Blank in the editor = 0 = not set.
+        unit_cost: pt.unitCost && pt.unitCost > 0 ? pt.unitCost : 0,
         // Points at the picture saved under catalog/<productId>/parts/ by save_product_thumbnail.
         mesh_file: `${stemOf(pt)}.png`,
         sort_order: idx,

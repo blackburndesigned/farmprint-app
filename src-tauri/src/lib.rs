@@ -1286,7 +1286,14 @@ fn dispatch_invoke_inner(state: &AppState, cmd: &str, args: Value) -> Result<Val
             let mut ledger = state.ledger.lock().map_err(|e| e.to_string())?;
             if let Some(prod_val) = args.get("product") {
                 if let Ok(prod) = serde_json::from_value::<Product>(prod_val.clone()) {
-                    let snap = ledger.upsert_product(prod).map_err(|e| e.to_string())?;
+                    // Pricing mode ("fixed" | "sum") rides next to the product; absent = unchanged.
+                    let price_mode = prod_val
+                        .get("price_mode")
+                        .or_else(|| args.get("price_mode"))
+                        .and_then(|v| v.as_str());
+                    let snap = ledger
+                        .upsert_product_with_mode(prod, price_mode)
+                        .map_err(|e| e.to_string())?;
                     return serde_json::to_value(snap).map_err(|e| e.to_string());
                 }
             }

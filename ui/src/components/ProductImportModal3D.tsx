@@ -12,6 +12,7 @@ import { analyzeClientMeshHealth } from "./productImport/meshHealth";
 import { DetailsStep } from "./productImport/DetailsStep";
 import { PartsStep } from "./productImport/PartsStep";
 import { ViewsStep } from "./productImport/ViewsStep";
+import { costCoverage, overwriteMessage, planModeSwitch, sumCostCents, type PriceMode } from "../partCost";
 import { Crosshair, Package } from "lucide-react";
 import { Icon } from "../icons";
 
@@ -36,7 +37,7 @@ export const ProductImportModal3D: React.FC<ProductImportModal3DProps> = ({
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [categories, setCategories] = useState<string[]>([]);
   const [categoryDraft, setCategoryDraft] = useState("");
-  const [costText, setCostText] = useState("");
+  const [priceMode, setPriceMode] = useState<PriceMode>("fixed");
   const [sourceFileName, setSourceFileName] = useState("");
   const [activePreset, setActivePreset] = useState<FramingPreset | null>("threeQuarter");
   const [framingPreset, setFramingPreset] = useState<FramingPreset>("threeQuarter");
@@ -88,6 +89,7 @@ export const ProductImportModal3D: React.FC<ProductImportModal3DProps> = ({
       setSku(editingDraft.sku || "");
       setCategory(editingDraft.category || "");
       setBasePriceUsd(editingDraft.basePriceUsd || 0);
+      setPriceMode(editingDraft.priceMode === "sum" ? "sum" : "fixed");
       setShippingBox(editingDraft.shippingBox || "Small");
       setLightingPreset(editingDraft.lightingPreset || "Standard");
       {
@@ -139,7 +141,7 @@ export const ProductImportModal3D: React.FC<ProductImportModal3DProps> = ({
     setSelectedIds([]);
     setCategories([]);
     setCategoryDraft("");
-    setCostText("");
+    setPriceMode("fixed");
     setSourceFileName("");
     setExtraViews([]);
     setSelectedViewId("");
@@ -218,12 +220,14 @@ export const ProductImportModal3D: React.FC<ProductImportModal3DProps> = ({
         name: swatch.name,
         hex: swatch.hex,
         label: swatch.material ? `${swatch.name} · ${swatch.material}` : swatch.name,
+        costPerKg: swatch.cost_per_kg > 0 ? swatch.cost_per_kg : 0,
       }))
     : FILAMENT_SWATCHES.map((swatch) => ({
         id: swatch.hex,
         name: swatch.name,
         hex: swatch.hex,
         label: swatch.name,
+        costPerKg: 0,
       }));
 
   const handleFilesSelected = async (files: FileList | File[]) => {
@@ -351,6 +355,25 @@ export const ProductImportModal3D: React.FC<ProductImportModal3DProps> = ({
     setSelectedViewId("");
     setFramingToken((token) => token + 1);
   };
+  // Sum mode: the price follows the Prints parts' costs as they are typed.
+  const costedParts = parts.map((part) => ({ prints: part.role === "Prints", unitCost: part.unitCost }));
+  const sumCents = sumCostCents(costedParts);
+  const changePriceMode = async (next: PriceMode) => {
+    if (next === priceMode) return;
+    const plan = planModeSwitch(priceMode, next, Math.round(basePriceUsd * 100), costedParts);
+    if (plan.action === "confirm") {
+      const ok = await askConfirm({
+        title: "Replace the price you typed?",
+        message: overwriteMessage(plan.replacedCents, plan.sumCents),
+        confirmLabel: "Use sum of part costs",
+        cancelLabel: "Keep my price",
+      });
+      if (!ok) return;
+    } else if (next === "fixed") {
+      setBasePriceUsd(plan.typedCents / 100); // the last computed price is the starting price
+    }
+    setPriceMode(next);
+  };
   const togglePart = (id: string) => {
     setSelectedIds((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]));
   };
@@ -400,7 +423,8 @@ export const ProductImportModal3D: React.FC<ProductImportModal3DProps> = ({
         name: productName.trim() || "Custom 3D Product",
         sku: sku.trim() || "FP-CUSTOM",
         category: categories.join(", ") || category.trim() || "Custom 3D Prints",
-        basePriceUsd,
+        basePriceUsd: priceMode === "sum" ? sumCents / 100 : basePriceUsd,
+        priceMode,
         shippingBox,
         lightingPreset,
         cameraPreset: activePreset === "front" ? "Front" : activePreset === "top" ? "Top" : "Iso",
@@ -626,8 +650,10 @@ export const ProductImportModal3D: React.FC<ProductImportModal3DProps> = ({
                   <DetailsStep
                     productName={productName}
                     setProductName={setProductName}
-                    costText={costText}
-                    setCostText={setCostText}
+                    priceMode={priceMode}
+                    onPriceModeChange={(mode) => void changePriceMode(mode)}
+                    sumCents={sumCents}
+                    coverage={costCoverage(costedParts)}
                     basePriceUsd={basePriceUsd}
                     setBasePriceUsd={setBasePriceUsd}
                     categories={categories}

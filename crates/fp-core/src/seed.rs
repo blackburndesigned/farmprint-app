@@ -70,6 +70,13 @@ pub const FEEDER_NOZZLE_COLUMNS: [(&str, &str); 1] = [("nozzle", "TEXT")];
 /// Schema version unchanged (3).
 pub const ORDER_SHIP_BY_COLUMNS: [(&str, &str); 1] = [("ship_by", "TEXT")];
 
+/// Product pricing mode (2026-12-04): nullable, additive. `NULL` (and `'fixed'`) = Fixed,
+/// one blanket price typed by the user; `'sum'` = the price is the sum of the Prints parts'
+/// `catalog_parts.unit_cost`. `products.price_cents` always holds the price in force, so
+/// orders, publish and the shop read it unchanged. Existing products stay NULL = Fixed.
+/// Schema version unchanged (3).
+pub const PRODUCT_PRICE_MODE_COLUMNS: [(&str, &str); 1] = [("price_mode", "TEXT")];
+
 /// `shop_settings` key holding when Insights tracking began (`InsightsTracking`).
 pub const INSIGHTS_TRACKING_KEY: &str = "insights_tracking";
 
@@ -83,6 +90,7 @@ pub fn init_schema(conn: &Connection) -> CoreResult<()> {
     add_missing_columns(conn, "printers", &PRINTER_CLEARANCE_COLUMNS)?;
     add_missing_columns(conn, "filaments", &FILAMENT_VENDOR_COLUMNS)?;
     add_missing_columns(conn, "orders", &ORDER_SHIP_BY_COLUMNS)?;
+    add_missing_columns(conn, "products", &PRODUCT_PRICE_MODE_COLUMNS)?;
     // Printer status history (2026-11-25): one row per status change, for Insights
     // utilization. Additive, local only. Schema version unchanged (3).
     conn.execute_batch(
@@ -386,7 +394,7 @@ pub fn seed_if_empty(conn: &Connection) -> CoreResult<()> {
     ];
     for (id, name, sku, price, weight, box_name, box_cost, custom_txt) in products {
         conn.execute(
-            "INSERT INTO products VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO products (id, name, sku, price_cents, packed_weight_oz, default_box_name, box_cost_cents, supports_custom_text) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![id, name, sku, price, weight, box_name, box_cost, custom_txt],
         )?;
     }

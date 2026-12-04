@@ -1,5 +1,6 @@
 // Saves and reloads the editor source for a product (part meshes + editor settings)
 // under catalog/<productId>/, so an existing product can be reopened in the editor.
+import { priceModeOf } from "./partCost";
 import { analyzeClientMeshHealth } from "./components/productImport/meshHealth";
 import {
   CreatedCatalogProductPayload,
@@ -82,6 +83,7 @@ export function buildEditorJson(payload: CreatedCatalogProductPayload): string {
     sku: payload.sku,
     category: payload.category,
     basePriceUsd: payload.basePriceUsd,
+    priceMode: payload.priceMode === "sum" ? "sum" : "fixed",
     shippingBox: payload.shippingBox,
     lightingPreset: payload.lightingPreset,
     cameraPreset: payload.cameraPreset,
@@ -96,7 +98,9 @@ export function buildEditorJson(payload: CreatedCatalogProductPayload): string {
       showInPicture: p.showInPicture,
       defaultColorName: p.defaultColorName,
       defaultColorHex: p.defaultColorHex,
-      grams: p.grams,
+      // null = not set (blank in the editor).
+      grams: p.grams > 0 ? p.grams : null,
+      unitCost: p.unitCost && p.unitCost > 0 ? p.unitCost : null,
       printMinutes: p.printMinutes,
       printerType: p.printerType,
       meshStem: stems.get(p.id) || editorPartStem(p.partName),
@@ -188,6 +192,7 @@ export async function loadProductEditorDraft(
       defaultColorName: fil?.name ?? sp?.defaultColorName ?? "",
       defaultColorHex: fil?.hex ?? sp?.defaultColorHex ?? "#888888",
       grams: cp?.grams ?? sp?.grams ?? 0,
+      unitCost: cp?.unit_cost ?? sp?.unitCost ?? 0,
       printMinutes: cp?.print_minutes ?? sp?.printMinutes ?? 0,
       printerType: sp?.printerType ?? "",
       meshPositions: positions,
@@ -205,6 +210,7 @@ export async function loadProductEditorDraft(
     sku: product.sku || saved?.sku || "",
     category: saved?.category ?? "",
     basePriceUsd: product.price_cents ? product.price_cents / 100 : saved?.basePriceUsd ?? 0,
+    priceMode: priceModeOf(product),
     shippingBox: (["Small", "Medium", "Large"].includes(box) ? box : saved?.shippingBox ?? "Small") as any,
     lightingPreset: saved?.lightingPreset ?? "Standard",
     cameraPreset: saved?.cameraPreset ?? "Iso",

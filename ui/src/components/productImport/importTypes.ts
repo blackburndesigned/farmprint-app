@@ -14,7 +14,11 @@ export interface ImportedStudioPart {
   showInPicture: boolean;
   defaultColorName: string;
   defaultColorHex: string;
+  /** Material weight in grams. 0 = not set (from a sliced 3MF when there is one). */
   grams: number;
+  /** Cost of this part in dollars. 0 or missing = not set. Counts toward a Sum price only
+   *  for a Prints part. */
+  unitCost?: number;
   printMinutes: number;
   printerType: string;
   meshPositions: number[];
@@ -126,6 +130,9 @@ export interface CreatedCatalogProductPayload {
   sku: string;
   category: string;
   basePriceUsd: number;
+  /** "fixed" = basePriceUsd is one blanket price; "sum" = the price is the sum of the
+   *  Prints parts' costs (basePriceUsd then holds that sum). Missing = fixed. */
+  priceMode?: "fixed" | "sum";
   shippingBox: "Small" | "Medium" | "Large";
   lightingPreset: "Soft" | "Standard" | "Hard";
   cameraPreset: "Iso" | "Front" | "Top" | "Right";
