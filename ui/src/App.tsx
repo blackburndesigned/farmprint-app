@@ -7,7 +7,7 @@ import { isTauri } from "@tauri-apps/api/core";
 import { invoke, setKnownSnapshot } from "./tauriInvoke";
 import { assignPartStems, buildEditorJson, loadProductEditorDraft, meshToStlBase64 } from "./productEditorSource";
 import { UpdateBanner } from "./updater";
-import { forgetCatalogProduct, registerCatalogProducts, registerCustomNeutralPartPng, registerPaintOverlay, registerProductComposite, registerProductLayers } from "./partThumbnails";
+import { forgetCatalogProduct, registerCatalogProducts, registerCustomNeutralPartPng, registerPartPaintOverlay, registerProductComposite, registerProductLayers } from "./partThumbnails";
 import { buildPartPaintJson } from "./components/studio/faceRegions";
 import { FALLBACK_SNAPSHOT } from "./mockData";
 import {
@@ -340,11 +340,13 @@ export default function App() {
       const picture = pt.neutralThumbnailDataUrl || pt.bakedThumbnailDataUrl;
       if (picture) {
         // Painted faces go over the neutral picture (the colored fallback already has them).
-        registerPaintOverlay(picture, pt.neutralThumbnailDataUrl && pt.paintThumbnailDataUrl ? pt.paintThumbnailDataUrl : "");
+        const overlay = pt.neutralThumbnailDataUrl && pt.paintThumbnailDataUrl ? pt.paintThumbnailDataUrl : "";
         registerCustomNeutralPartPng(`${payload.id}::${pt.id}`, picture);
+        registerPartPaintOverlay(`${payload.id}::${pt.id}`, overlay);
         // Name key only when the name is unique; a duplicate name can't pick one picture.
         if (payload.parts.filter((o) => o.partName === pt.partName).length === 1) {
           registerCustomNeutralPartPng(`${payload.id}::${pt.partName}`, picture);
+          registerPartPaintOverlay(`${payload.id}::${pt.partName}`, overlay);
         }
       }
     }
