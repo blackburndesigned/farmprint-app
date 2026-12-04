@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import { CameraState, FramingPreset, Vec3 } from "../../viewportCamera";
 
 export interface EdgeSegment3D {
@@ -34,20 +35,42 @@ export interface StudioPartLayer {
   meshIndices?: number[];
   /** When true, the part is drawn but ignored by click-picking and by captureLayers. */
   pickIgnore?: boolean;
+  /** Painted faces: RGBA per source triangle (A 255 = painted). Pictures only, never printed. */
+  paintTint?: Uint8Array | null;
+}
+
+/** The triangle under the pointer in Paint mode. */
+export interface PaintHit {
+  partId: string;
+  /** Source triangle index (into meshIndices / 3). */
+  tri: number;
+  /** Hit point in model millimetres. */
+  point: Vec3;
+  /** Unit normal of the triangle. */
+  normal: Vec3;
+}
+
+export interface PaintTools {
+  /** Pointer moved over a triangle (or off the model: null). Not called while dragging. */
+  onHover: (hit: PaintHit | null) => void;
+  /** A tap (not a drag) in Paint mode. */
+  onTap: (hit: PaintHit | null, mods: { shiftKey: boolean; metaKey: boolean; ctrlKey: boolean }) => void;
+  /** Drawn in the viewport's top-left corner while Paint mode is on. */
+  panel?: ReactNode;
 }
 
 export type ViewportBackdrop = "default" | "checker" | "dark" | "midGray" | "light";
 export type MeshShading = "standard" | "depth" | "cel";
-export type ManipulateTarget = "model" | "light";
+export type ManipulateTarget = "model" | "light" | "paint";
 
 export interface ThumbnailViewportHandle {
   capture: (size: number) => string;
   /** Each visible part rendered alone, neutral white with alpha, with the exact camera and
    *  framing of capture(), so the layers stack back into the product picture. */
-  captureLayers: (size: number, opts?: { ids?: string[] }) => Array<{ id: string; dataUrl: string }>;
+  captureLayers: (size: number, opts?: { ids?: string[] }) => Array<{ id: string; dataUrl: string; paintDataUrl?: string }>;
   /** captureLayers, yielding a frame between parts so the window stays responsive.
    *  `ids` limits it to those parts (e.g. only parts shown in the picture). */
-  captureLayersAsync: (size: number, opts?: { ids?: string[]; onProgress?: (done: number, total: number) => void }) => Promise<Array<{ id: string; dataUrl: string }>>;
+  captureLayersAsync: (size: number, opts?: { ids?: string[]; onProgress?: (done: number, total: number) => void }) => Promise<Array<{ id: string; dataUrl: string; paintDataUrl?: string }>>;
   applyFraming: (preset: FramingPreset, resetView: boolean) => void;
   getCamera: () => CameraState;
   setCamera: (camera: CameraState) => void;
@@ -89,6 +112,8 @@ export interface ThumbnailViewportProps {
   controlsCollapsed?: boolean;
   /** Text shown when there is nothing to draw. */
   emptyMessage?: string;
+  /** Face painting (Product Editor picture step). Adds Paint to the Model | Light toggle. */
+  paintTools?: PaintTools;
 }
 
 export const PRESETS: FramingPreset[] = ["threeQuarter", "front", "top"];

@@ -28,6 +28,7 @@ import { isPictureOnlyCatalogPart } from "../previewColors";
 import type { FilamentSwatch, Product } from "../types";
 import { cameraFromJson, isVec3, modelCache, modelGeneration, subscribeModelGeneration } from "./orderModelCache";
 import { buildInscriptionPreviewMesh, inscriptionFromSaved } from "../inscriptionPreview";
+import { replayPaint } from "./studio/faceRegions";
 
 // ---------------------------------------------------------------------------------------
 // Types saved per order line (local app data only)
@@ -64,6 +65,8 @@ interface OrderModelPart {
   visible: boolean;
   selectable: boolean;
   defaultHex: string;
+  /** Painted faces from the Product Editor (fixed colors, whatever filament the order uses). */
+  paintTint?: Uint8Array | null;
 }
 
 export interface OrderModel {
@@ -109,6 +112,7 @@ export function loadOrderModel(product: Product, filaments: FilamentSwatch[]): P
         visible,
         selectable: visible && !!cp && !isPictureOnlyCatalogPart(cp),
         defaultHex: p.defaultColorHex || "#888888",
+        paintTint: replayPaint(p.meshPositions || [], p.meshIndices || [], p.paintStrokes),
       };
     });
     const sl = draft.studioLighting;
@@ -256,14 +260,15 @@ function modelBounds(model: OrderModel): Bounds | null {
 
 function renderSquare(
   model: OrderModel, camera: CameraState, size: number, hexFor: (id: string) => string, onlyId?: string,
-  opts: { supersample?: number } = {}
+  /** `paint`: draw painted faces (order pictures do; layers and masks don't). */
+  opts: { supersample?: number; paint?: boolean } = {}
 ): HTMLCanvasElement | null {
   // The GL context is multisampled; extra supersampling only pays off for large pictures.
   const ss = opts.supersample ?? (size <= 1024 ? 2 : 1);
   const px = Math.round(size * ss);
   const parts = drawable(model)
     .filter((p) => !onlyId || p.id === onlyId)
-    .map((p) => ({ hex: hexFor(p.id), positions: p.positions, indices: p.indices, selected: false }));
+    .map((p) => ({ hex: hexFor(p.id), positions: p.positions, indices: p.indices, selected: false, tint: opts.paint ? p.paintTint : null }));
   const gl = renderViewportGL({
     width: px, height: px, camera: fitted(camera), bounds: modelBounds(model), parts,
     shading: "standard", keyIntensity: model.lights.key, fillIntensity: model.lights.fill, ambientIntensity: model.lights.ambient,
@@ -337,7 +342,7 @@ export async function renderOrderThumbnail(
   const resolved = resolveCamera(model, camera, product.id);
   const cam = fitted(resolved ? cloneCam(resolved) : model.defaultCamera);
   const colors = colorsWithDefaults(model, partColors);
-  const pic = renderSquare(model, cam, size, (id) => colors[id], undefined, { supersample: opts.supersample });
+  const pic = renderSquare(model, cam, size, (id) => colors[id], undefined, { supersample: opts.supersample, paint: true });
   if (!pic) return null;
   return {
     pngDataUrl: pic.toDataURL("image/png"),
@@ -456,6 +461,7 @@ export const OrderViewport3D = forwardRef<OrderViewport3DHandle, OrderViewport3D
       visible: p.visible,
       meshPositions: p.positions,
       meshIndices: p.indices,
+      paintTint: p.paintTint || null,
     }));
     if (preview?.mesh) {
       list.push({

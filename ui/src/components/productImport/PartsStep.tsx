@@ -1,5 +1,6 @@
 import React from "react";
 import { PartOrbitThumb } from "../StudioViewport3D";
+import { PaintedBadge } from "../studio/FacePaint";
 import { type ImportedStudioPart, type StudioPartRole } from "./importTypes";
 import { PartCostFields } from "./PartCostFields";
 import { FormSection, fieldStyle, iconChip, menuItem, menuPop, plainButton } from "./importFormUi";
@@ -24,7 +25,9 @@ export const PartsStep: React.FC<{
   setRemovedGroup: React.Dispatch<React.SetStateAction<{ group: { id: string; title: string; memberPartIds: string[]; }; index: number; } | null>>;
   productHasAddOns: boolean;
   setProductHasAddOns: React.Dispatch<React.SetStateAction<boolean>>;
-}> = ({ selectedIds, setPartGroups, parts, setSelectedIds, setSetAllOpen, setAllOpen, setParts, colorChoices, togglePart, setRemovedPart, removedPart, partGroups, removedGroup, setRemovedGroup, productHasAddOns, setProductHasAddOns }) => (
+  /** Painted faces per part id (tiles show them and a brush badge). */
+  paintTints?: Map<string, Uint8Array | null>;
+}> = ({ selectedIds, setPartGroups, parts, setSelectedIds, setSetAllOpen, setAllOpen, setParts, colorChoices, togglePart, setRemovedPart, removedPart, partGroups, removedGroup, setRemovedGroup, productHasAddOns, setProductHasAddOns, paintTints }) => (
   <div style={{ padding: "8px 12px 16px" }}>
     <FormSection
       title="Parts"
@@ -92,7 +95,13 @@ export const PartsStep: React.FC<{
                   camera={part.thumbnailCamera}
                   onCameraChange={(cam) => setParts((prev) => prev.map((item) => item.id === part.id ? { ...item, thumbnailCamera: cam } : item))}
                   onTap={() => togglePart(part.id)}
+                  tint={paintTints?.get(part.id)}
                 />
+                {paintTints?.get(part.id) && (
+                  <div style={{ position: "absolute", left: 4, bottom: 4, pointerEvents: "none" }}>
+                    <PaintedBadge />
+                  </div>
+                )}
                 <div style={{ position: "absolute", top: 4, left: 4, right: 4, display: "flex", justifyContent: "space-between", pointerEvents: "none" }}>
                   <button
                     type="button"

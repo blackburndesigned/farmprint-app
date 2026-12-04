@@ -14,6 +14,8 @@ import { PartsStep } from "./productImport/PartsStep";
 import { ViewsStep } from "./productImport/ViewsStep";
 import { costCoverage, overwriteMessage, planModeSwitch, sumCostCents, type PriceMode } from "../partCost";
 import { Crosshair, Package } from "lucide-react";
+import { useFacePaint, type PaintablePart } from "./studio/FacePaint";
+import { replayPaint } from "./studio/faceRegions";
 import { Icon } from "../icons";
 
 export const ProductImportModal3D: React.FC<ProductImportModal3DProps> = ({
@@ -124,7 +126,11 @@ export const ProductImportModal3D: React.FC<ProductImportModal3DProps> = ({
       );
       setInscription(editingDraft.inscription);
       setStep(1);
-      setImportStatusBanner(null);
+      setManipulate("model");
+      {
+        const lost = (editingDraft as CreatedCatalogProductPayload).paintLost || 0;
+        setImportStatusBanner(lost > 0 ? `${lost} painted area${lost === 1 ? "" : "s"} couldn't be carried over, repaint ${lost === 1 ? "it" : "them"}.` : null);
+      }
       setSourceFileName("");
       setPartGroups([]);
       setRemovedGroup(null);
@@ -154,6 +160,7 @@ export const ProductImportModal3D: React.FC<ProductImportModal3DProps> = ({
     setWorkStatus("");
     setActivePreset("threeQuarter");
     setStep(1);
+    setManipulate("model");
     setInscription({
       enabled: false,
       targetPartName: "",
@@ -180,6 +187,8 @@ export const ProductImportModal3D: React.FC<ProductImportModal3DProps> = ({
     nextCamera = cameraPreset
   ): ImportedStudioPart[] =>
     list.map((p) => {
+      // Painted faces: on the colored tile, and as their own overlay over the neutral one.
+      const tint = replayPaint(p.meshPositions, p.meshIndices, p.paintStrokes);
       // The part picture is the part's own tile: its camera (angle, zoom, pan) and lights,
       // white albedo like the composite layers, transparent background.
       const neutralUrl =
@@ -200,8 +209,11 @@ export const ProductImportModal3D: React.FC<ProductImportModal3DProps> = ({
       return {
         ...p,
         neutralThumbnailDataUrl: neutralUrl || p.neutralThumbnailDataUrl,
+        paintThumbnailDataUrl: tint
+          ? renderPartTileCamera({ positions: p.meshPositions, indices: p.meshIndices, camera: p.thumbnailCamera, size: 256, hex: "#FFFFFF", tint, paintOnly: true }) || undefined
+          : undefined,
         bakedThumbnailDataUrl:
-          renderPartTileCamera({ positions: p.meshPositions, indices: p.meshIndices, camera: p.thumbnailCamera, size: 96, hex: p.defaultColorHex }) ||
+          renderPartTileCamera({ positions: p.meshPositions, indices: p.meshIndices, camera: p.thumbnailCamera, size: 96, hex: p.defaultColorHex, tint }) ||
           renderPartThumbnailDataUrl({
           partName: p.partName,
           colorHex: p.defaultColorHex,
@@ -329,6 +341,19 @@ export const ProductImportModal3D: React.FC<ProductImportModal3DProps> = ({
     setWorkStatus("");
   };
 
+  const facePaint = useFacePaint({
+    parts: parts as PaintablePart[],
+    setParts: setParts as unknown as (update: (prev: PaintablePart[]) => PaintablePart[]) => void,
+    active: manipulate === "paint" && step === 3,
+    onDone: () => setManipulate("model"),
+    colorChoices,
+  });
+  const displayTints = facePaint.displayTints;
+  // Paint lives in the picture step; leaving it goes back to Model.
+  useEffect(() => {
+    if (step !== 3 && manipulate === "paint") setManipulate("model");
+  }, [step, manipulate]);
+
   const studioLayers: StudioPartLayer[] = useMemo(
     () =>
       parts.map((p) => ({
@@ -341,8 +366,9 @@ export const ProductImportModal3D: React.FC<ProductImportModal3DProps> = ({
         health: p.meshHealth,
         meshPositions: p.meshPositions,
         meshIndices: p.meshIndices,
+        paintTint: displayTints.get(p.id) || null,
       })),
-    [parts]
+    [parts, displayTints]
   );
 
   if (!open) return null;
@@ -397,7 +423,7 @@ export const ProductImportModal3D: React.FC<ProductImportModal3DProps> = ({
             onProgress: (done, total) => setSaveProgress(`Saving pictures… ${done}/${total}`),
           })).flatMap((l, i) => {
             const part = bakedParts.find((p) => p.id === l.id);
-            return part ? [{ partId: part.id, partName: part.partName, dataUrl: l.dataUrl, compositeZ: i }] : [];
+            return part ? [{ partId: part.id, partName: part.partName, dataUrl: l.dataUrl, compositeZ: i, ...(l.paintDataUrl ? { paintDataUrl: l.paintDataUrl } : {}) }] : [];
           })
         : [];
       const compositeThumbnailDataUrl =
@@ -629,6 +655,7 @@ export const ProductImportModal3D: React.FC<ProductImportModal3DProps> = ({
                     framingToken={framingToken}
                     framingPreset={framingPreset}
                     resetOnFrame={resetOnFrame}
+                    paintTools={step === 3 ? facePaint.paintTools : undefined}
                   />
                 </div>
               </div>
@@ -681,6 +708,7 @@ export const ProductImportModal3D: React.FC<ProductImportModal3DProps> = ({
                     setRemovedGroup={setRemovedGroup}
                     productHasAddOns={productHasAddOns}
                     setProductHasAddOns={setProductHasAddOns}
+                    paintTints={facePaint.paintTints}
                   />
                 )}
 

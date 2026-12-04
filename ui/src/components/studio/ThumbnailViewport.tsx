@@ -1,12 +1,13 @@
 import { forwardRef, useEffect, useImperativeHandle, useRef, useState } from "react";
 import { Bounds, CameraState, FramingPreset, Vec3, boundsOfParts, cameraForPreset, clampedZoom, cloneCamera, defaultCamera, dot, normalize, presetDirection } from "../../viewportCamera";
-import { onGLRestored } from "../../meshRendererGL";
-import { type ManipulateTarget, type MeshShading, type ThumbnailViewportHandle, type ThumbnailViewportProps, type ViewportBackdrop } from "./viewportTypes";
+import { onGLRestored, pickTriangleGL } from "../../meshRendererGL";
+import { type ManipulateTarget, type MeshShading, type PaintHit, type ThumbnailViewportHandle, type ThumbnailViewportProps, type ViewportBackdrop } from "./viewportTypes";
 import { JOG_DEG_PER_SEC, JOG_PAN_PX_PER_SEC, JOG_ZOOM_PER_SEC, VIEWPORT_HINT, anglesToLight, bindViewportGestures, lightToAngles, nudgeOrbit, nudgePan, nudgeRoll, nudgeZoom, startJog } from "./viewportGestures";
 import { sizeCanvas } from "./PartOrbitThumb";
-import { type DrawPart, drawGuides, nextFrame, paintBackdrop, pickPartAt, projectScene } from "./viewportDrawing";
+import { type DrawPart, drawGuides, nextFrame, paintBackdrop, pickPartAt, pickTriangleAt, projectScene, rayTriangle, viewRay } from "./viewportDrawing";
 import { ViewControls, hudButton, iconButton, menuStyle } from "./ViewControls";
 import { Grid3x3 } from "lucide-react";
+import { meshTopology } from "./faceRegions";
 import { Icon } from "../../icons";
 
 export const ThumbnailViewport = forwardRef<ThumbnailViewportHandle, ThumbnailViewportProps>(
@@ -99,6 +100,7 @@ export const ThumbnailViewport = forwardRef<ThumbnailViewportHandle, ThumbnailVi
           positions: part.meshPositions || [],
           indices: part.meshIndices || [],
           selected: live.selectedIds.includes(part.id) || (!!live.onPartClick && hoveredRef.current === part.id),
+          tint: part.paintTint,
         }));
       if (drawParts.length === 0) {
         ctx.fillStyle = "rgba(80,80,80,0.8)";
@@ -122,11 +124,14 @@ export const ThumbnailViewport = forwardRef<ThumbnailViewportHandle, ThumbnailVi
       redraw();
     };
 
+    /** `paint`: "normal" draws painted faces (the product picture), "none" leaves them out
+     *  (neutral layers and visibility masks), "only" draws just the painted faces. */
     const renderSquareCanvas = (
       size: number,
       onlyId?: string,
       hexOverride?: string,
-      hexFor?: (id: string) => string
+      hexFor?: (id: string) => string,
+      paint: "normal" | "none" | "only" = "normal"
     ): HTMLCanvasElement | null => {
         const liveCanvas = canvasRef.current;
         const width = liveCanvas?.clientWidth || size;
@@ -153,11 +158,12 @@ export const ThumbnailViewport = forwardRef<ThumbnailViewportHandle, ThumbnailVi
             positions: part.meshPositions || [],
             indices: part.meshIndices || [],
             selected: false,
+            tint: paint === "none" ? null : part.paintTint,
           }));
         const lights = intensityRef.current;
         projectScene(
           ctx, cw, ch, { ...camRef.current, zoom: 1, pan: [0, 0, 0] as Vec3 }, drawParts, live.shading,
-          lights.key, lights.fill, lights.ambient, visibleBounds(), ps
+          lights.key, lights.fill, lights.ambient, visibleBounds(), ps, paint === "only"
         );
         const side = Math.min(off.width, off.height);
         const square = document.createElement("canvas");
@@ -177,33 +183,53 @@ export const ThumbnailViewport = forwardRef<ThumbnailViewportHandle, ThumbnailVi
      *  white: pixels that change are where this part wins the depth test. The part's own
      *  white render is then masked to those pixels, so hidden parts never paint over
      *  the parts in front of them. */
-    const renderOccludedLayer = (size: number, partId: string, allBlack: ImageData | null): string => {
-      const solo = renderSquareCanvas(size, partId, "#FFFFFF");
-      if (!solo) return "";
-      if (!allBlack) return solo.toDataURL("image/png");
-      const lit = renderSquareCanvas(size, undefined, undefined, (id) => (id === partId ? "#FFFFFF" : "#000000"));
+    const renderOccludedLayer = (size: number, partId: string, allBlack: ImageData | null): { dataUrl: string; paintDataUrl?: string } => {
+      const solo = renderSquareCanvas(size, partId, "#FFFFFF", undefined, "none");
+      if (!solo) return { dataUrl: "" };
+      const part = propsRef.current.parts.find((p) => p.id === partId);
+      // Painted faces of this part alone, same camera and lights, in their paint colors.
+      const paintSolo = part?.paintTint ? renderSquareCanvas(size, partId, "#FFFFFF", undefined, "only") : null;
+      if (!allBlack) return { dataUrl: solo.toDataURL("image/png"), paintDataUrl: paintSolo?.toDataURL("image/png") };
+      const lit = renderSquareCanvas(size, undefined, undefined, (id) => (id === partId ? "#FFFFFF" : "#000000"), "none");
       const lctx = lit?.getContext("2d");
       const sctx = solo.getContext("2d");
-      if (!lit || !lctx || !sctx) return solo.toDataURL("image/png");
+      if (!lit || !lctx || !sctx) return { dataUrl: solo.toDataURL("image/png") };
       const a = lctx.getImageData(0, 0, size, size).data;
       const b = allBlack.data;
       const img = sctx.getImageData(0, 0, size, size);
       const d = img.data;
+      const vis = new Float32Array(size * size);
       let any = false;
-      for (let i = 0; i < d.length; i += 4) {
+      for (let i = 0, k = 0; i < d.length; i += 4, k++) {
         const diff = Math.abs(a[i] - b[i]) + Math.abs(a[i + 1] - b[i + 1]) + Math.abs(a[i + 2] - b[i + 2]);
         // Soft edge: antialiased boundary pixels keep partial coverage.
-        const vis = Math.min(1, diff / 24);
-        d[i + 3] = Math.round(d[i + 3] * vis);
+        vis[k] = Math.min(1, diff / 24);
+        d[i + 3] = Math.round(d[i + 3] * vis[k]);
         if (d[i + 3] > 0) any = true;
       }
-      if (!any) return "";
+      if (!any) return { dataUrl: "" };
       sctx.putImageData(img, 0, 0);
-      return solo.toDataURL("image/png");
+      let paintDataUrl: string | undefined;
+      const pctx = paintSolo?.getContext("2d");
+      if (paintSolo && pctx) {
+        // Same visibility mask as the layer, so paint never shows through parts in front.
+        const pimg = pctx.getImageData(0, 0, size, size);
+        const pd = pimg.data;
+        let painted = false;
+        for (let i = 0, k = 0; i < pd.length; i += 4, k++) {
+          pd[i + 3] = Math.round(pd[i + 3] * vis[k]);
+          if (pd[i + 3] > 0) painted = true;
+        }
+        if (painted) {
+          pctx.putImageData(pimg, 0, 0);
+          paintDataUrl = paintSolo.toDataURL("image/png");
+        }
+      }
+      return { dataUrl: solo.toDataURL("image/png"), paintDataUrl };
     };
 
     const layerBase = (size: number): ImageData | null =>
-      renderSquareCanvas(size, undefined, undefined, () => "#000000")?.getContext("2d")?.getImageData(0, 0, size, size) || null;
+      renderSquareCanvas(size, undefined, undefined, () => "#000000", "none")?.getContext("2d")?.getImageData(0, 0, size, size) || null;
     const layerParts = (ids?: string[]) =>
       propsRef.current.parts.filter(
         (part) => part.visible && !part.pickIgnore && part.meshPositions && part.meshIndices && part.meshIndices.length >= 3 && (!ids || ids.includes(part.id))
@@ -223,18 +249,18 @@ export const ThumbnailViewport = forwardRef<ThumbnailViewportHandle, ThumbnailVi
       captureLayers(size: number, opts?: { ids?: string[] }) {
         const allBlack = layerBase(size);
         return layerParts(opts?.ids)
-          .map((part) => ({ id: part.id, dataUrl: renderOccludedLayer(size, part.id, allBlack) }))
+          .map((part) => ({ id: part.id, ...renderOccludedLayer(size, part.id, allBlack) }))
           .filter((l) => !!l.dataUrl);
       },
       async captureLayersAsync(size: number, opts?: { ids?: string[]; onProgress?: (done: number, total: number) => void }) {
         const allBlack = layerBase(size);
         const list = layerParts(opts?.ids);
-        const out: Array<{ id: string; dataUrl: string }> = [];
+        const out: Array<{ id: string; dataUrl: string; paintDataUrl?: string }> = [];
         for (let i = 0; i < list.length; i++) {
           opts?.onProgress?.(i, list.length);
           await nextFrame();
-          const dataUrl = renderOccludedLayer(size, list[i].id, allBlack);
-          if (dataUrl) out.push({ id: list[i].id, dataUrl });
+          const layer = renderOccludedLayer(size, list[i].id, allBlack);
+          if (layer.dataUrl) out.push({ id: list[i].id, ...layer });
         }
         opts?.onProgress?.(list.length, list.length);
         return out;
@@ -272,6 +298,50 @@ export const ThumbnailViewport = forwardRef<ThumbnailViewportHandle, ThumbnailVi
     const pickAtRef = useRef(pickAt);
     pickAtRef.current = pickAt;
 
+    /** Paint mode: the triangle under a client point. GPU id pick, ray pick without WebGL. */
+    const paintPickAt = (clientX: number, clientY: number): PaintHit | null => {
+      const canvas = canvasRef.current;
+      if (!canvas) return null;
+      const rect = canvas.getBoundingClientRect();
+      const live = propsRef.current;
+      const visible = live.parts.filter((part) => part.visible && !part.pickIgnore && part.meshPositions && part.meshIndices && part.meshIndices.length >= 3);
+      const x = clientX - rect.left, y = clientY - rect.top;
+      const bounds = visibleBounds();
+      let partId: string | null = null;
+      let tri = -1;
+      const gpu = pickTriangleGL({
+        width: rect.width, height: rect.height, x, y, camera: camRef.current, bounds,
+        parts: visible.map((part) => ({ positions: part.meshPositions || [], indices: part.meshIndices || [] })),
+      });
+      if (gpu === undefined) {
+        const hit = pickTriangleAt({
+          x, y, width: rect.width, height: rect.height, camera: camRef.current, bounds,
+          parts: visible.map((part) => ({ id: part.id, positions: part.meshPositions || [], indices: part.meshIndices || [] })),
+        });
+        if (hit) { partId = hit.id; tri = hit.tri; }
+      } else if (gpu) {
+        partId = visible[gpu.part]?.id ?? null;
+        tri = gpu.tri;
+      }
+      const part = partId ? visible.find((p) => p.id === partId) : null;
+      if (!part || tri < 0) return null;
+      const pos = part.meshPositions || [], ind = part.meshIndices || [];
+      const topo = meshTopology(pos, ind);
+      const normal: Vec3 = [topo.normals[tri * 3], topo.normals[tri * 3 + 1], topo.normals[tri * 3 + 2]];
+      const ray = viewRay(x, y, rect.width, rect.height, camRef.current, bounds);
+      let point: Vec3;
+      const dist = ray ? rayTriangle(ray.eye, ray.dir, pos, ind, tri) : -1;
+      if (ray && dist > 0) point = [ray.eye[0] + ray.dir[0] * dist, ray.eye[1] + ray.dir[1] * dist, ray.eye[2] + ray.dir[2] * dist];
+      else {
+        const c = (k: number, axis: number) => pos[ind[tri * 3 + k] * 3 + axis];
+        point = [0, 1, 2].map((axis) => (c(0, axis) + c(1, axis) + c(2, axis)) / 3) as Vec3;
+      }
+      return { partId: part.id, tri, point, normal };
+    };
+    const paintPickRef = useRef(paintPickAt);
+    paintPickRef.current = paintPickAt;
+    const painting = () => propsRef.current.manipulate === "paint" && !!propsRef.current.paintTools;
+
     const redrawRef = useRef(redraw);
     redrawRef.current = redraw;
     const frameRef2 = useRef(frame);
@@ -285,7 +355,8 @@ export const ThumbnailViewport = forwardRef<ThumbnailViewportHandle, ThumbnailVi
       const stop = bindViewportGestures(canvas, {
         camera: () => camRef.current,
         bounds: () => visibleBounds(),
-        manipulate: () => propsRef.current.manipulate,
+        // Paint mode orbits and pans like Model mode; only taps and hover paint.
+        manipulate: () => (propsRef.current.manipulate === "paint" ? "model" : propsRef.current.manipulate),
         intensities: () => intensityRef.current,
         setIntensities: (next) => {
           intensityRef.current = next;
@@ -298,7 +369,7 @@ export const ThumbnailViewport = forwardRef<ThumbnailViewportHandle, ThumbnailVi
           const lk = camRef.current.light.join(",");
           if (lk !== lightKeyRef.current) reportLight2.current();
           const preset = presetRef.current;
-          if (preset && propsRef.current.manipulate === "model") {
+          if (preset && propsRef.current.manipulate !== "light") {
             const expected = presetDirection(preset);
             if (Math.abs(dot(normalize(camRef.current.direction), expected) - 1) > 0.02) {
               presetRef.current = null;
@@ -317,6 +388,11 @@ export const ThumbnailViewport = forwardRef<ThumbnailViewportHandle, ThumbnailVi
         },
         redraw: () => redrawRef.current(),
         onTap: (event) => {
+          if (painting()) {
+            if (!event) return;
+            propsRef.current.paintTools?.onTap(paintPickRef.current(event.clientX, event.clientY), { shiftKey: event.shiftKey, metaKey: event.metaKey, ctrlKey: event.ctrlKey });
+            return;
+          }
           const cb = propsRef.current.onPartClick;
           if (!cb || !event) return;
           cb(pickAtRef.current(event.clientX, event.clientY), { metaKey: event.metaKey, ctrlKey: event.ctrlKey, shiftKey: event.shiftKey });
@@ -331,7 +407,29 @@ export const ThumbnailViewport = forwardRef<ThumbnailViewportHandle, ThumbnailVi
         canvas.style.cursor = id ? "pointer" : "grab";
         redrawRef.current();
       };
+      let paintHoverFrame = 0;
+      let paintHoverPt: { x: number; y: number } | null = null;
+      let paintHovering = false;
+      const onPaintHover = (event: PointerEvent) => {
+        if (event.pointerType === "touch") return;
+        canvas.style.cursor = "crosshair";
+        if (event.buttons !== 0) {
+          if (paintHovering) { paintHovering = false; propsRef.current.paintTools?.onHover(null); }
+          return;
+        }
+        paintHoverPt = { x: event.clientX, y: event.clientY };
+        if (paintHoverFrame) return;
+        paintHoverFrame = window.requestAnimationFrame(() => {
+          paintHoverFrame = 0;
+          if (!paintHoverPt || !painting()) return;
+          const hit = paintPickRef.current(paintHoverPt.x, paintHoverPt.y);
+          paintHovering = !!hit;
+          propsRef.current.paintTools?.onHover(hit);
+        });
+      };
       const onHoverMove = (event: PointerEvent) => {
+        if (painting()) { onPaintHover(event); return; }
+        if (paintHovering) { paintHovering = false; propsRef.current.paintTools?.onHover(null); canvas.style.cursor = "grab"; }
         if (!propsRef.current.onPartClick || event.pointerType === "touch") return;
         if (event.buttons !== 0) { setHover(null); return; }
         hoverPt = { x: event.clientX, y: event.clientY };
@@ -341,7 +439,12 @@ export const ThumbnailViewport = forwardRef<ThumbnailViewportHandle, ThumbnailVi
           if (hoverPt) setHover(pickAtRef.current(hoverPt.x, hoverPt.y));
         });
       };
-      const onHoverLeave = () => { hoverPt = null; setHover(null); };
+      const onHoverLeave = () => {
+        hoverPt = null;
+        setHover(null);
+        paintHoverPt = null;
+        if (paintHovering) { paintHovering = false; propsRef.current.paintTools?.onHover(null); }
+      };
       canvas.addEventListener("pointermove", onHoverMove);
       canvas.addEventListener("pointerleave", onHoverLeave);
       const observer = new ResizeObserver(() => redrawRef.current());
@@ -354,6 +457,7 @@ export const ThumbnailViewport = forwardRef<ThumbnailViewportHandle, ThumbnailVi
         canvas.removeEventListener("pointermove", onHoverMove);
         canvas.removeEventListener("pointerleave", onHoverLeave);
         if (hoverFrame) window.cancelAnimationFrame(hoverFrame);
+        if (paintHoverFrame) window.cancelAnimationFrame(paintHoverFrame);
         observer.disconnect();
         if (frameRef.current) window.cancelAnimationFrame(frameRef.current);
         frameRef.current = 0; // else a cancelled frame id blocks every later redraw (StrictMode remount)
@@ -371,6 +475,11 @@ export const ThumbnailViewport = forwardRef<ThumbnailViewportHandle, ThumbnailVi
           title={VIEWPORT_HINT}
           style={{ width: "100%", height: "100%", display: "block", touchAction: "none", cursor: "grab", outline: "none" }}
         />
+        {props.manipulate === "paint" && props.paintTools?.panel && (
+          <div style={{ position: "absolute", top: 10, left: 10, zIndex: 2, maxHeight: "calc(100% - 70px)", overflow: "auto" }}>
+            {props.paintTools.panel}
+          </div>
+        )}
         <ViewControls
           open={controlsOpen}
           onToggle={() => setControlsOpen((v) => !v)}
@@ -420,15 +529,16 @@ export const ThumbnailViewport = forwardRef<ThumbnailViewportHandle, ThumbnailVi
             boxShadow: "0 1px 4px rgba(0,0,0,0.18)",
           }}
         >
-          <div style={{ display: "flex", width: 148, borderRadius: 6, overflow: "hidden", border: "1px solid color-mix(in srgb, canvastext 18%, transparent)" }}>
-            {(["model", "light"] as ManipulateTarget[]).map((item) => (
+          <div style={{ display: "flex", width: props.paintTools ? 210 : 148, borderRadius: 6, overflow: "hidden", border: "1px solid color-mix(in srgb, canvastext 18%, transparent)" }}>
+            {((props.paintTools ? ["model", "light", "paint"] : ["model", "light"]) as ManipulateTarget[]).map((item) => (
               <button
                 key={item}
                 type="button"
+                title={item === "paint" ? "Paint faces for the product pictures (pictures only)" : undefined}
                 onClick={() => props.onManipulate(item)}
                 style={hudButton(props.manipulate === item)}
               >
-                {item === "model" ? "Model" : "Light"}
+                {item === "model" ? "Model" : item === "light" ? "Light" : "Paint"}
               </button>
             ))}
           </div>

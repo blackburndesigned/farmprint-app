@@ -2,6 +2,7 @@ import { StudioMeshHealth } from "../StudioViewport3D";
 import { CameraState, clampedZoom, defaultCamera } from "../../viewportCamera";
 import { CATALOG_BASE } from "../../partThumbnails";
 import { FilamentSwatch } from "../../types";
+import type { PaintStroke } from "../studio/faceRegions";
 export type ImportedProductCatalogDraft = any;
 
 export type StudioPartRole = "Prints" | "Color only" | "Picture only";
@@ -30,6 +31,10 @@ export interface ImportedStudioPart {
   /** Camera the user left in this part's tile (angle, zoom, pan). The saved part picture
    *  uses it. Null/absent = default ¾ tile view. Saved as part_icon_cameras. */
   thumbnailCamera?: CameraState | null;
+  /** Painted faces for the pictures (replayed in order). Never printed. Saved in parts/part_paint.json. */
+  paintStrokes?: PaintStroke[];
+  /** Painted faces alone, with the tile's camera: saved as parts/<stem>_paint.png. */
+  paintThumbnailDataUrl?: string;
 }
 
 /** part_icon_cameras row (Swift: direction/up/zoom; plus pan/light). Reads camelCase or snake_case. */
@@ -141,12 +146,14 @@ export interface CreatedCatalogProductPayload {
   compositeThumbnailDataUrl?: string;
   /** Per-part neutral layers rendered with the same camera as compositeThumbnailDataUrl
    *  (back to front), so order thumbnails can be recolored live. */
-  compositeLayers?: Array<{ partId?: string; partName: string; dataUrl: string; compositeZ: number }>;
+  compositeLayers?: Array<{ partId?: string; partName: string; dataUrl: string; compositeZ: number; paintDataUrl?: string }>;
   /** Main-viewport lighting chosen in the editor (persisted in editor.json). */
   studioLighting?: { key: number; fill: number; ambient: number; light?: [number, number, number] };
   /** Viewport camera the product picture was captured from (persisted in editor.json as
    *  viewCamera) so New Order's 3D builder opens at the same angle. */
   viewCamera?: CameraState;
+  /** Painted areas that couldn't be carried over to a changed part model (set when loading). */
+  paintLost?: number;
 }
 
 export interface ProductImportModal3DProps {

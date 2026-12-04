@@ -298,6 +298,7 @@ export function forgetCatalogProduct(productId: string) {
   PRODUCT_HERO_DATA_URLS.delete(id);
   PRODUCT_HERO_DATA_URLS.delete(productId.trim());
   SESSION_LAYERS.delete(id);
+  forgetPaintIndex(productId);
   forgetProductPictureFiles(productId);
   clearCompositeCacheFor(productId);
 }
@@ -356,15 +357,85 @@ export function isPictureUrl(s: string): boolean {
 /** Layers saved this session (data URLs) win over files that may still be cached stale. */
 const SESSION_LAYERS = new Map<string, Array<{ imageStem: string; iconStem: string; name: string; partId?: string; compositeZ: number; file: string }>>();
 
+// ---- Painted faces (Product Editor Paint mode; pictures only) -----------------------------
+//
+// A painted part gets an overlay picture beside its neutral one, rendered with the same camera
+// and lights: parts/<stem>_paint.png (part tile) and parts/layer_<stem>_paint.png (composite
+// layer). Only painted faces are opaque. The overlay is drawn on top after tinting, so painted
+// colors stay fixed whatever filament an order picks. Unpainted products have no overlays.
+// layers.json lists them: `paintImageStem` per layer, `partPaintStems` { <iconStem>: <stem> }.
+
+/** Overlays registered this session (picture data URL -> overlay data URL). */
+const PAINT_OVERLAY_BY_URL = new Map<string, string>();
+/** Folder -> (picture stem -> overlay stem), read from the folder's parts/layers.json. */
+const PAINT_INDEX_CACHE = new Map<string, Promise<Map<string, string>>>();
+/** Bumped whenever paint may have changed; part of every tint and composite cache key. */
+let paintRevision = 0;
+
+/** Registers (or with "" clears) the paint overlay for a picture URL saved this session. */
+export function registerPaintOverlay(pictureUrl: string, overlayUrl: string) {
+  if (!pictureUrl) return;
+  if (overlayUrl) PAINT_OVERLAY_BY_URL.set(pictureUrl, overlayUrl);
+  else PAINT_OVERLAY_BY_URL.delete(pictureUrl);
+  paintRevision++;
+}
+
+/** Drops cached paint lookups for one product folder (after a save or delete). */
+function forgetPaintIndex(folderId: string) {
+  for (const key of Array.from(PAINT_INDEX_CACHE.keys())) {
+    if (key.toLowerCase() === (folderId || "").toLowerCase()) PAINT_INDEX_CACHE.delete(key);
+  }
+  paintRevision++;
+}
+
+function folderPaintIndex(folderId: string): Promise<Map<string, string>> {
+  let p = PAINT_INDEX_CACHE.get(folderId);
+  if (p) return p;
+  p = fetch(`${CATALOG_BASE}/${encodeURIComponent(folderId)}/parts/layers.json`)
+    .then((r) => (r.ok ? r.json() : null))
+    .then((j) => {
+      const map = new Map<string, string>();
+      for (const l of (Array.isArray(j?.layers) ? j.layers : []) as any[]) {
+        if (l?.imageStem && l?.paintImageStem) map.set(String(l.imageStem), String(l.paintImageStem));
+      }
+      const tiles = j?.partPaintStems;
+      if (tiles && typeof tiles === "object") {
+        for (const [stem, paintStem] of Object.entries(tiles as Record<string, unknown>)) {
+          if (stem && typeof paintStem === "string" && paintStem) map.set(stem, paintStem);
+        }
+      }
+      return map;
+    })
+    .catch(() => new Map<string, string>());
+  PAINT_INDEX_CACHE.set(folderId, p);
+  return p;
+}
+
+/** The paint overlay URL for a part or layer picture, or null when the part isn't painted. */
+async function paintOverlayFor(url: string): Promise<string | null> {
+  const session = PAINT_OVERLAY_BY_URL.get(url);
+  if (session) return session;
+  const prefix = `${CATALOG_BASE}/`;
+  if (!url.startsWith(prefix)) return null;
+  const m = /^([^/?#]+)\/parts\/([^/?#]+)\.png(?:[?#].*)?$/.exec(url.slice(prefix.length));
+  if (!m) return null;
+  let folder: string;
+  try { folder = decodeURIComponent(m[1]); } catch { return null; }
+  const paintStem = (await folderPaintIndex(folder)).get(m[2]);
+  return paintStem ? `${prefix}${encodeURIComponent(folder)}/parts/${paintStem}.png` : null;
+}
+
 /** Registers the per-part layers a product save just baked (same camera as product.png). */
 export function registerProductLayers(
   productId: string,
-  layers: Array<{ imageStem: string; iconStem: string; name: string; partId?: string; compositeZ: number; file: string }>
+  layers: Array<{ imageStem: string; iconStem: string; name: string; partId?: string; compositeZ: number; file: string; paintFile?: string }>
 ) {
   const id = (productId || "").trim();
   if (!id) return;
-  SESSION_LAYERS.set(id.toLowerCase(), layers);
+  SESSION_LAYERS.set(id.toLowerCase(), layers.map(({ paintFile: _paintFile, ...l }) => l));
+  for (const l of layers) registerPaintOverlay(l.file, l.paintFile || "");
   LAYERS_JSON_CACHE.delete(id);
+  forgetPaintIndex(id);
   forgetProductPictureFiles(id);
   clearCompositeCacheFor(id);
 }
@@ -487,14 +558,17 @@ export async function getTintedPartCanvas(
   forCompositeLayer = false,
   productId?: string,
   /** Largest side of the tinted canvas. Default 256; larger only for print-size composites. */
-  maxDim = 256
+  maxDim = 256,
+  /** Draw the part's painted faces on top (off for faint "ghost" parts). */
+  withPaint = true
 ): Promise<HTMLCanvasElement> {
   // Any absolute URL (fpcatalog://, http://fpcatalog.localhost, data:, /catalog) is used as is;
   // only bare part names resolve through the catalog.
   const url = isPictureUrl(partNameOrUrl) ? partNameOrUrl : resolvePartCatalogPngUrl(partNameOrUrl, productId);
   const cacheKey =
     `${url}::${(colorHex || "#888888").toLowerCase()}::${forCompositeLayer ? "layer" : "tile"}::v9` +
-    (maxDim === 256 ? "" : `::${maxDim}`);
+    (maxDim === 256 ? "" : `::${maxDim}`) +
+    (withPaint ? `::p${paintRevision}` : "::nopaint");
   const cachedCanvas = TINT_CANVAS_CACHE.get(cacheKey);
   if (cachedCanvas) return cachedCanvas;
 
@@ -607,6 +681,12 @@ export async function getTintedPartCanvas(
     }
 
     ctx.putImageData(imageData, 0, 0);
+    if (withPaint) {
+      // Painted faces keep their own colors, drawn over the tinted part.
+      const overlayUrl = await paintOverlayFor(url);
+      const overlay = overlayUrl ? await loadImage(overlayUrl).catch(() => null) : null;
+      if (overlay) ctx.drawImage(overlay, 0, 0, width, height);
+    }
     remember(TINT_CANVAS_CACHE, cacheKey, canvas, CACHE_LIMIT.tintCanvases);
     return canvas;
   })();
@@ -627,7 +707,7 @@ export async function getTintedPartPng(
     partNameOrUrl.startsWith("/") || partNameOrUrl.startsWith("data:")
       ? partNameOrUrl
       : resolvePartCatalogPngUrl(partNameOrUrl, productId);
-  const cacheKey = `${url}::${(colorHex || "#888888").toLowerCase()}::${forCompositeLayer ? "layer" : "tile"}::v9`;
+  const cacheKey = `${url}::${(colorHex || "#888888").toLowerCase()}::${forCompositeLayer ? "layer" : "tile"}::v9::p${paintRevision}`;
   const cached = TINT_CACHE.get(cacheKey);
   if (cached) return cached;
 
@@ -946,7 +1026,7 @@ export const ProductCompositeThumb: React.FC<{
   const compositeKey =
     `${productIdOrName}::${parts
       .map((p) => `${p.partId || ""}:${p.partName}:${p.colorHex}:${p.visible !== false ? 1 : 0}`)
-      .join("|")}::${inscriptionText || ""}::${liveTint ? "live" : "hero"}${ghostHidden ? "::ghost" : ""}::v8` + (R === 240 ? "" : `::${R}px`);
+      .join("|")}::${inscriptionText || ""}::${liveTint ? "live" : "hero"}${ghostHidden ? "::ghost" : ""}::v8::p${paintRevision}` + (R === 240 ? "" : `::${R}px`);
 
   const [src, setSrc] = useState<string>(() => COMPOSITE_CACHE.get(compositeKey) || "");
 
@@ -990,7 +1070,7 @@ export const ProductCompositeThumb: React.FC<{
           if (ghostHidden) {
             const ghosts = await Promise.all(
               steps.map((l) =>
-                l.color ? null : getTintedPartCanvas(l.file, GHOST_HEX, true, undefined, tintMax).catch(() => null)
+                l.color ? null : getTintedPartCanvas(l.file, GHOST_HEX, true, undefined, tintMax, false).catch(() => null)
               )
             );
             ctx.save();

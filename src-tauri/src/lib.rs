@@ -418,6 +418,69 @@ mod print_mesh_tests {
         );
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    /// Painted faces are for pictures only: a product's paint file and paint overlays never
+    /// change the plate file Print! hands the slicer.
+    #[test]
+    fn paint_files_never_change_the_plate() {
+        let root = std::env::temp_dir().join(format!("fp-paint-plate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let pid = format!("fp-paint-product-{}", std::process::id());
+        let parts = root.join("catalog").join(&pid).join("parts");
+        std::fs::create_dir_all(&parts).unwrap();
+        std::fs::write(
+            parts.join("base.stl"),
+            stl(&[
+                [[0., 0., 0.], [20., 0., 0.], [0., 20., 0.]],
+                [[20., 0., 0.], [20., 20., 0.], [0., 20., 0.]],
+                [[0., 0., 0.], [0., 20., 0.], [0., 0., 8.]],
+            ]),
+        )
+        .unwrap();
+        let units: Vec<_> = (0..2)
+            .map(|i| (unit(&pid, "Base", i), "base.png".to_string()))
+            .collect();
+        let plate = || {
+            let meshes = load_unit_meshes(&root, &units).unwrap();
+            build_plate_bytes(&super::plate_items_for(&units, &meshes), None).unwrap()
+        };
+        let before = plate();
+        std::fs::write(
+            parts.join("part_paint.json"),
+            r##"{"version":1,"parts":{"Base":{"strokes":[{"mode":"face","tolerance":1,"color":"#FF0000","seeds":[{"tri":0,"point":[5,5,0],"normal":[0,0,1]}]}]}}}"##,
+        )
+        .unwrap();
+        std::fs::write(parts.join("base_paint.png"), b"\x89PNG overlay").unwrap();
+        std::fs::write(parts.join("layer_base_paint.png"), b"\x89PNG overlay").unwrap();
+        let after = plate();
+        assert_eq!(before, after, "paint must not change the plate bytes");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn old_paint_overlays_are_removed_by_name_only() {
+        let dir = std::env::temp_dir().join(format!("fp-paint-clean-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let parts = dir.join("parts");
+        std::fs::create_dir_all(&parts).unwrap();
+        for f in ["base.png", "base_paint.png", "layer_base.png", "layer_base_paint.png", "wall_paint.png", "part_paint.json"] {
+            std::fs::write(parts.join(f), b"x").unwrap();
+        }
+        std::fs::write(
+            parts.join("layers.json"),
+            r#"{"version":1,"layers":[{"imageStem":"layer_base","paintImageStem":"layer_base_paint"}],"partPaintStems":{"base":"base_paint"}}"#,
+        )
+        .unwrap();
+        super::remove_paint_overlays(&dir);
+        assert!(!parts.join("base_paint.png").exists());
+        assert!(!parts.join("layer_base_paint.png").exists());
+        assert!(!parts.join("part_paint.json").exists());
+        // Pictures not listed as paint overlays stay (a part named "Wall Paint" has wall_paint.png).
+        for f in ["base.png", "layer_base.png", "wall_paint.png", "layers.json"] {
+            assert!(parts.join(f).exists(), "{f} must stay");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// The unit's saved part model: its catalog mesh_file stem first, then the plain part-name stem.
@@ -1114,6 +1177,43 @@ fn write_catalog_png(
 
 const AUTHORED_MARKER: &str = ".farmprint-authored";
 
+/// Paint overlay picture stems listed in a product's parts/layers.json: each layer's
+/// `paintImageStem` and the `partPaintStems` values (part tiles).
+fn paint_overlay_stems(layers_json: &serde_json::Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Some(layers) = layers_json.get("layers").and_then(|v| v.as_array()) {
+        for l in layers {
+            if let Some(stem) = l.get("paintImageStem").and_then(|v| v.as_str()) {
+                out.push(stem.to_string());
+            }
+        }
+    }
+    if let Some(tiles) = layers_json.get("partPaintStems").and_then(|v| v.as_object()) {
+        for stem in tiles.values().filter_map(|v| v.as_str()) {
+            out.push(stem.to_string());
+        }
+    }
+    out.retain(|s| !s.is_empty());
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Removes a product's old paint overlays (only the files its layers.json names, so a part
+/// whose own name ends in "paint" keeps its picture) and its part_paint.json.
+fn remove_paint_overlays(product_dir: &Path) {
+    let parts = product_dir.join("parts");
+    if let Some(index) = std::fs::read(parts.join("layers.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+    {
+        for stem in paint_overlay_stems(&index) {
+            let _ = std::fs::remove_file(parts.join(format!("{}.png", safe_part_stem(&stem))));
+        }
+    }
+    let _ = std::fs::remove_file(parts.join("part_paint.json"));
+}
+
 fn remove_authored_catalog_files(state: &AppState, product_id: &str) {
     let Ok(id) = safe_catalog_id(product_id) else {
         return;
@@ -1339,6 +1439,17 @@ fn dispatch_invoke_inner(state: &AppState, cmd: &str, args: Value) -> Result<Val
                 .unwrap_or_default();
             let png = png_bytes_from_data_url(composite)?;
             write_catalog_png(state, product_id, "product.png", &png)?;
+            // Painted faces (pictures only). When the caller sends part_paint_json, the old
+            // overlay pictures go first; this save writes the current ones below.
+            let part_paint_json = args
+                .get("part_paint_json")
+                .or_else(|| args.get("partPaintJson"))
+                .and_then(|v| v.as_str());
+            if part_paint_json.is_some() {
+                if let Some(root) = app_data_catalog_dir(state) {
+                    remove_paint_overlays(&root.join(product_id));
+                }
+            }
             if let Some(parts) = args.get("parts").and_then(|v| v.as_array()) {
                 for part in parts {
                     let stem = safe_part_stem(
@@ -1409,6 +1520,21 @@ fn dispatch_invoke_inner(state: &AppState, cmd: &str, args: Value) -> Result<Val
                         "parts/part_icon_cameras.json",
                         cams_json.as_bytes(),
                     )?;
+                }
+            }
+            // Strokes for the painted faces; "" means nothing is painted (no file).
+            if let Some(paint_json) = part_paint_json {
+                if !paint_json.is_empty()
+                    && serde_json::from_str::<serde_json::Value>(paint_json).is_ok()
+                {
+                    write_catalog_png(
+                        state,
+                        product_id,
+                        "parts/part_paint.json",
+                        paint_json.as_bytes(),
+                    )?;
+                } else if let Some(root) = app_data_catalog_dir(state) {
+                    let _ = std::fs::remove_file(root.join(product_id).join("parts/part_paint.json"));
                 }
             }
             // Per-part layer index (same camera as product.png) read by partThumbnails.
