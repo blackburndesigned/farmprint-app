@@ -9,13 +9,35 @@ import {
   type PaintMode,
   type PaintSeed,
   type PaintStroke,
-  defaultTolerance,
+  type Vec3Tuple,
+  BRUSH_RADIUS_DEFAULT_MM,
+  BRUSH_RADIUS_MAX_MM,
+  BRUSH_RADIUS_MIN_MM,
+  FACE_TOLERANCE_DEG,
+  SMART_FILL_DEFAULT_DEG,
+  SMART_FILL_MAX_DEG,
+  SMART_FILL_MIN_DEG,
+  brushRegion,
   meshTopology,
   normalizePaintHex,
   regionFor,
   replayPaint,
 } from "./faceRegions";
 import type { PaintHit, PaintTools } from "./viewportTypes";
+
+/**
+ * Paint panel tools. Face, Smart fill (saved as mode "surface") and Triangle select a region
+ * from a click; Brush selects the triangles you drag over and is saved as "triangle" strokes.
+ */
+export type PaintTool = "face" | "surface" | "brush" | "triangle";
+const TOOLS: PaintTool[] = ["face", "surface", "brush", "triangle"];
+const TOOL_LABEL: Record<PaintTool, string> = { face: "Face", surface: "Smart fill", brush: "Brush", triangle: "Triangle" };
+const TOOL_TIP: Record<PaintTool, string> = {
+  face: "The flat face you click",
+  surface: "Follows smooth curves (a round side, a fillet) and stops at edges sharper than the fill angle",
+  brush: "Drag over the model to select what's under the brush",
+  triangle: "One triangle",
+};
 
 export const PAINT_PICTURES_ONLY_NOTE = "Painted faces are for pictures only. They don't change the print file, filament or cost.";
 
@@ -31,6 +53,8 @@ export interface PaintablePart {
 interface SelectedSeed {
   partId: string;
   seed: PaintSeed;
+  /** Brushed triangle: always just `seed.tri`, whatever the click tool is. */
+  brush?: boolean;
 }
 
 type PaintSnapshot = Record<string, PaintStroke[] | undefined>;
@@ -38,6 +62,52 @@ type PaintSnapshot = Record<string, PaintStroke[] | undefined>;
 const SELECT_HEX: [number, number, number] = [10, 132, 255];
 const RECENT_KEY = "farmprint.paint.recentColors";
 const RECENT_MAX = 8;
+const TOOL_KEY = "farmprint.paint.tool";
+
+interface ToolSettings {
+  tool: PaintTool;
+  /** Face: degrees off the clicked triangle. */
+  face: number;
+  /** Smart fill: largest angle between neighbouring triangles. */
+  surface: number;
+  /** Brush radius, mm. */
+  brush: number;
+}
+
+const clamp = (v: unknown, lo: number, hi: number, dflt: number) => (typeof v === "number" && isFinite(v) ? Math.min(hi, Math.max(lo, v)) : dflt);
+
+function readToolSettings(): ToolSettings {
+  let raw: Partial<ToolSettings> = {};
+  try {
+    raw = JSON.parse(globalThis.localStorage?.getItem(TOOL_KEY) || "{}") || {};
+  } catch {
+    raw = {};
+  }
+  return {
+    tool: TOOLS.includes(raw.tool as PaintTool) ? (raw.tool as PaintTool) : "surface",
+    face: clamp(raw.face, 0, 30, FACE_TOLERANCE_DEG),
+    surface: clamp(raw.surface, SMART_FILL_MIN_DEG, SMART_FILL_MAX_DEG, SMART_FILL_DEFAULT_DEG),
+    brush: clamp(raw.brush, BRUSH_RADIUS_MIN_MM, BRUSH_RADIUS_MAX_MM, BRUSH_RADIUS_DEFAULT_MM),
+  };
+}
+
+function writeToolSettings(t: ToolSettings) {
+  try {
+    globalThis.localStorage?.setItem(TOOL_KEY, JSON.stringify(t));
+  } catch {
+    // storage unavailable: the tool resets next time
+  }
+}
+
+/** Centre of a source triangle (the seed point saved for a brushed triangle). */
+function triCenter(positions: ArrayLike<number>, indices: ArrayLike<number>, t: number): Vec3Tuple {
+  const out: Vec3Tuple = [0, 0, 0];
+  for (let k = 0; k < 3; k++) {
+    const v = indices[t * 3 + k] * 3;
+    for (let a = 0; a < 3; a++) out[a] += (positions[v + a] ?? 0) / 3;
+  }
+  return out;
+}
 
 function readRecent(): string[] {
   try {
@@ -97,9 +167,20 @@ export function useFacePaint(opts: {
   colorChoices: Array<{ id: string; name: string; hex: string }>;
 }) {
   const { parts, setParts, active, onDone, colorChoices } = opts;
-  const [mode, setMode] = useState<PaintMode>("face");
-  const [tolerances, setTolerances] = useState<Record<PaintMode, number>>({ face: defaultTolerance("face"), surface: defaultTolerance("surface"), triangle: 0 });
-  const tolerance = tolerances[mode];
+  const [settings, setSettings] = useState<ToolSettings>(() => readToolSettings());
+  const updateSettings = useCallback((change: Partial<ToolSettings>) => {
+    setSettings((prev) => {
+      const next = { ...prev, ...change };
+      writeToolSettings(next);
+      return next;
+    });
+  }, []);
+  const tool = settings.tool;
+  // Click tool the region seeds follow (Brush keeps the last one, so a mixed selection works).
+  const [clickTool, setClickTool] = useState<PaintMode>(() => (settings.tool === "brush" ? "surface" : settings.tool));
+  const mode: PaintMode = tool === "brush" ? clickTool : tool;
+  const tolerance = mode === "face" ? settings.face : mode === "surface" ? settings.surface : 0;
+  const brushRadius = settings.brush;
   const [selection, setSelection] = useState<SelectedSeed[]>([]);
   const [hover, setHover] = useState<{ partId: string; tris: Set<number> } | null>(null);
   const [recent, setRecent] = useState<string[]>(() => readRecent());
@@ -120,13 +201,24 @@ export function useFacePaint(opts: {
     [partById, mode, tolerance]
   );
 
-  // Selected triangles per part (regions follow the current mode and tolerance).
+  /** Triangles under the brush at a hit (facing the camera, connected to the hit triangle). */
+  const brushAt = useCallback(
+    (hit: PaintHit): number[] => {
+      const part = partById.get(hit.partId);
+      if (!part) return [];
+      return brushRegion(part.meshPositions, part.meshIndices, hit.tri, hit.point as Vec3Tuple, brushRadius, (hit.viewDir as Vec3Tuple | undefined) ?? null);
+    },
+    [partById, brushRadius]
+  );
+
+  // Selected triangles per part (click regions follow the current mode and tolerance).
   const selectedTris = useMemo(() => {
     const out = new Map<string, Set<number>>();
     for (const s of selection) {
       let set = out.get(s.partId);
       if (!set) { set = new Set(); out.set(s.partId, set); }
-      for (const t of regionOf(s.partId, s.seed.tri)) set.add(t);
+      if (s.brush) set.add(s.seed.tri);
+      else for (const t of regionOf(s.partId, s.seed.tri)) set.add(t);
     }
     return out;
   }, [selection, regionOf]);
@@ -187,10 +279,22 @@ export function useFacePaint(opts: {
       }
       const hex = color ? normalizePaintHex(color) : "";
       if (hex === null) return;
-      const byPart = new Map<string, PaintSeed[]>();
-      for (const s of selection) byPart.set(s.partId, [...(byPart.get(s.partId) || []), s.seed]);
+      // Click seeds become one stroke in the click tool's mode; brushed triangles one
+      // "triangle" stroke (one seed per triangle), so files stay readable by older copies.
+      const byPart = new Map<string, { click: PaintSeed[]; brush: PaintSeed[] }>();
+      for (const s of selection) {
+        let row = byPart.get(s.partId);
+        if (!row) { row = { click: [], brush: [] }; byPart.set(s.partId, row); }
+        (s.brush ? row.brush : row.click).push(s.seed);
+      }
       commit(
-        (p) => [...(p.paintStrokes || []), { mode, tolerance: mode === "triangle" ? 0 : tolerance, color: hex, seeds: byPart.get(p.id) || [] }],
+        (p) => {
+          const row = byPart.get(p.id);
+          const added: PaintStroke[] = [];
+          if (row?.click.length) added.push({ mode, tolerance: mode === "triangle" ? 0 : tolerance, color: hex, seeds: row.click });
+          if (row?.brush.length) added.push({ mode: "triangle", tolerance: 0, color: hex, seeds: row.brush });
+          return [...(p.paintStrokes || []), ...added];
+        },
         (p) => byPart.has(p.id)
       );
       if (hex) {
@@ -268,15 +372,51 @@ export function useFacePaint(opts: {
   const onHover = useCallback(
     (hit: PaintHit | null) => {
       if (!hit) { if (hoverRef.current) setHover(null); return; }
+      if (tool === "brush") { setHover({ partId: hit.partId, tris: new Set(brushAt(hit)) }); return; }
       const cur = hoverRef.current;
       if (cur && cur.partId === hit.partId && cur.tris.has(hit.tri)) return; // same region
       setHover({ partId: hit.partId, tris: new Set(regionOf(hit.partId, hit.tri)) });
     },
-    [regionOf]
+    [regionOf, brushAt, tool]
   );
 
-  // A new mode or tolerance re-grows the hovered region on the next pointer move.
-  useEffect(() => { setHover(null); }, [mode, tolerance]);
+  // A new tool, tolerance or brush size re-grows the hovered region on the next pointer move.
+  useEffect(() => { setHover(null); }, [tool, mode, tolerance, brushRadius]);
+
+  // Brush: a drag adds the triangles under the brush to the selection; Shift-drag removes them.
+  const brushErase = useRef(false);
+  const onBrush = useCallback(
+    (phase: "start" | "move" | "end", hit: PaintHit | null, mods: { shiftKey: boolean }) => {
+      if (phase === "start") { brushErase.current = mods.shiftKey; setHint(""); }
+      if (phase === "end" || !hit) return;
+      const part = partById.get(hit.partId);
+      if (!part) return;
+      const tris = brushAt(hit);
+      if (!tris.length) return;
+      setHover({ partId: hit.partId, tris: new Set(tris) });
+      setSelection((prev) => {
+        const key = (s: SelectedSeed) => `${s.partId}:${s.seed.tri}`;
+        if (brushErase.current) {
+          const drop = new Set(tris.map((t) => `${hit.partId}:${t}`));
+          const next = prev.filter((s) => !(s.brush && drop.has(key(s))));
+          return next.length === prev.length ? prev : next;
+        }
+        const have = new Set(prev.filter((s) => s.brush).map(key));
+        const normals = meshTopology(part.meshPositions, part.meshIndices).normals;
+        const added: SelectedSeed[] = [];
+        for (const t of tris) {
+          if (have.has(`${hit.partId}:${t}`)) continue;
+          added.push({
+            partId: hit.partId,
+            brush: true,
+            seed: { tri: t, point: triCenter(part.meshPositions, part.meshIndices, t), normal: [normals[t * 3], normals[t * 3 + 1], normals[t * 3 + 2]] },
+          });
+        }
+        return added.length ? [...prev, ...added] : prev;
+      });
+    },
+    [partById, brushAt]
+  );
 
   const onTap = useCallback(
     (hit: PaintHit | null, mods: { shiftKey: boolean; metaKey: boolean; ctrlKey: boolean }) => {
@@ -287,7 +427,7 @@ export function useFacePaint(opts: {
       if (!additive) { setSelection([seed]); return; }
       // Shift-click on a selected region removes it; anywhere else adds.
       setSelection((prev) => {
-        const inside = prev.filter((s) => s.partId === hit.partId && regionOf(s.partId, s.seed.tri).includes(hit.tri));
+        const inside = prev.filter((s) => !s.brush && s.partId === hit.partId && regionOf(s.partId, s.seed.tri).includes(hit.tri));
         return inside.length ? prev.filter((s) => !inside.includes(s)) : [...prev, seed];
       });
     },
@@ -295,12 +435,21 @@ export function useFacePaint(opts: {
   );
 
   const paintedCount = parts.filter((p) => !!baseTints.get(p.id)).length;
+  const brushCount = selection.filter((s) => s.brush).length;
+  const areaCount = selection.length - brushCount;
   const panel = (
     <PaintPanel
-      mode={mode}
-      setMode={setMode}
+      tool={tool}
+      setTool={(t) => {
+        updateSettings({ tool: t });
+        if (t !== "brush") setClickTool(t);
+      }}
       tolerance={tolerance}
-      setTolerance={(v) => setTolerances((t) => ({ ...t, [mode]: v }))}
+      setTolerance={(v) => updateSettings(mode === "face" ? { face: v } : { surface: v })}
+      brushRadius={brushRadius}
+      setBrushRadius={(v) => updateSettings({ brush: v })}
+      areaCount={areaCount}
+      brushCount={brushCount}
       selectionCount={selection.length}
       colorChoices={colorChoices}
       recent={recent}
@@ -318,12 +467,12 @@ export function useFacePaint(opts: {
       hint={hint}
     />
   );
-  const paintTools: PaintTools = { onHover, onTap, panel };
+  const paintTools: PaintTools = { onHover, onTap, panel, ...(tool === "brush" ? { brush: { radiusMm: brushRadius, onStroke: onBrush } } : {}) };
   return { displayTints, paintTints: baseTints, paintTools };
 }
 
 const panelStyle: React.CSSProperties = {
-  width: 236,
+  width: 262,
   padding: 10,
   borderRadius: 10,
   background: "color-mix(in srgb, canvas 88%, transparent)",
@@ -357,10 +506,14 @@ const smallButton: React.CSSProperties = {
 };
 
 function PaintPanel(p: {
-  mode: PaintMode;
-  setMode: (m: PaintMode) => void;
+  tool: PaintTool;
+  setTool: (t: PaintTool) => void;
   tolerance: number;
   setTolerance: (v: number) => void;
+  brushRadius: number;
+  setBrushRadius: (v: number) => void;
+  areaCount: number;
+  brushCount: number;
   selectionCount: number;
   colorChoices: Array<{ id: string; name: string; hex: string }>;
   recent: string[];
@@ -393,36 +546,64 @@ function PaintPanel(p: {
         <button type="button" style={smallButton} disabled={!p.canUndo} onClick={p.onUndo} title="Undo (⌘Z)" aria-label="Undo">↶</button>
         <button type="button" style={smallButton} disabled={!p.canRedo} onClick={p.onRedo} title="Redo (⇧⌘Z)" aria-label="Redo">↷</button>
       </div>
-      <div style={segWrap}>
-        {(["face", "surface", "triangle"] as PaintMode[]).map((m) => (
+      <div style={segWrap} role="radiogroup" aria-label="Paint tool">
+        {TOOLS.map((t) => (
           <button
-            key={m}
+            key={t}
             type="button"
-            style={seg(p.mode === m)}
-            onClick={() => p.setMode(m)}
-            title={m === "face" ? "The flat face you click" : m === "surface" ? "Spreads across gentle edges, stops at sharp ones" : "One triangle"}
+            role="radio"
+            aria-checked={p.tool === t}
+            style={{ ...seg(p.tool === t), padding: "4px 2px", whiteSpace: "nowrap" }}
+            onClick={() => p.setTool(t)}
+            title={TOOL_TIP[t]}
           >
-            {m === "face" ? "Face" : m === "surface" ? "Surface" : "Triangle"}
+            {TOOL_LABEL[t]}
           </button>
         ))}
       </div>
-      <label style={{ display: "flex", alignItems: "center", gap: 6, opacity: p.mode === "triangle" ? 0.45 : 1 }}>
-        <span style={{ width: 62 }}>Tolerance</span>
-        <input
-          type="range"
-          min={0}
-          max={p.mode === "surface" ? 90 : 30}
-          step={0.5}
-          value={p.tolerance}
-          disabled={p.mode === "triangle"}
-          onChange={(e) => p.setTolerance(Number(e.target.value))}
-          style={{ flex: 1, minWidth: 0 }}
-          aria-label="Tolerance in degrees"
-        />
-        <span style={{ width: 34, textAlign: "right", fontVariantNumeric: "tabular-nums" }}>{p.mode === "triangle" ? "—" : `${p.tolerance}°`}</span>
-      </label>
+      {p.tool === "brush" ? (
+        <label style={{ display: "flex", alignItems: "center", gap: 6 }} title="Brush radius">
+          <span style={{ width: 62 }}>Brush size</span>
+          <input
+            type="range"
+            min={BRUSH_RADIUS_MIN_MM}
+            max={BRUSH_RADIUS_MAX_MM}
+            step={0.5}
+            value={p.brushRadius}
+            onChange={(e) => p.setBrushRadius(Number(e.target.value))}
+            style={{ flex: 1, minWidth: 0 }}
+            aria-label="Brush radius in millimetres"
+          />
+          <span style={{ width: 40, textAlign: "right", fontVariantNumeric: "tabular-nums" }}>{`${p.brushRadius} mm`}</span>
+        </label>
+      ) : (
+        <label
+          style={{ display: "flex", alignItems: "center", gap: 6, opacity: p.tool === "triangle" ? 0.45 : 1 }}
+          title={p.tool === "surface" ? "Smart fill crosses edges up to this angle: raise it for coarse curves, lower it to stop at gentle edges" : "How far off flat a face may bend"}
+        >
+          <span style={{ width: 62 }}>{p.tool === "surface" ? "Fill angle" : "Tolerance"}</span>
+          <input
+            type="range"
+            min={p.tool === "surface" ? SMART_FILL_MIN_DEG : 0}
+            max={p.tool === "surface" ? SMART_FILL_MAX_DEG : 30}
+            step={p.tool === "surface" ? 1 : 0.5}
+            value={p.tolerance}
+            disabled={p.tool === "triangle"}
+            onChange={(e) => p.setTolerance(Number(e.target.value))}
+            style={{ flex: 1, minWidth: 0 }}
+            aria-label={p.tool === "surface" ? "Fill angle in degrees" : "Tolerance in degrees"}
+          />
+          <span style={{ width: 40, textAlign: "right", fontVariantNumeric: "tabular-nums" }}>{p.tool === "triangle" ? "—" : `${p.tolerance}°`}</span>
+        </label>
+      )}
       <div style={{ opacity: 0.7 }}>
-        {p.selectionCount ? `${p.selectionCount} area${p.selectionCount === 1 ? "" : "s"} selected. Pick a color.` : "Click a face to select it. Shift-click adds or removes."}
+        {p.selectionCount
+          ? `${[p.areaCount ? `${p.areaCount} area${p.areaCount === 1 ? "" : "s"}` : "", p.brushCount ? `${p.brushCount} brushed triangle${p.brushCount === 1 ? "" : "s"}` : ""].filter(Boolean).join(" + ")} selected. Pick a color.`
+          : p.tool === "brush"
+            ? "Drag over the model to select. Shift-drag erases. Drag from the background or Option (Alt)-drag to rotate."
+            : p.tool === "surface"
+              ? "Click a surface: fills round curves and fillets, stops at sharp edges. Shift-click adds or removes."
+              : "Click a face to select it. Shift-click adds or removes."}
       </div>
       <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }} aria-label="Colors">
         <button type="button" style={{ ...swatchStyle("transparent"), backgroundImage: "linear-gradient(135deg, transparent 45%, #ff3b30 45%, #ff3b30 55%, transparent 55%)" }} title="Part color (removes paint)" aria-label="Part color (removes paint)" onClick={() => p.onColor("")} />

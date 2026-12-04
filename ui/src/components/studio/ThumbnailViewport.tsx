@@ -336,8 +336,32 @@ export const ThumbnailViewport = forwardRef<ThumbnailViewportHandle, ThumbnailVi
         const c = (k: number, axis: number) => pos[ind[tri * 3 + k] * 3 + axis];
         point = [0, 1, 2].map((axis) => (c(0, axis) + c(1, axis) + c(2, axis)) / 3) as Vec3;
       }
-      return { partId: part.id, tri, point, normal };
+      return { partId: part.id, tri, point, normal, ...(ray ? { viewDir: ray.dir } : {}) };
     };
+    /** Screen pixels per model millimetre at a hit (for the brush ring). */
+    const pxPerMmAt = (clientX: number, clientY: number, hit: PaintHit): number => {
+      const canvas = canvasRef.current;
+      if (!canvas) return 0;
+      const rect = canvas.getBoundingClientRect();
+      const x = clientX - rect.left, y = clientY - rect.top;
+      const bounds = visibleBounds();
+      const a = viewRay(x, y, rect.width, rect.height, camRef.current, bounds);
+      const b = viewRay(x + 20, y, rect.width, rect.height, camRef.current, bounds);
+      if (!a || !b) return 0;
+      const f = normalize(camRef.current.direction);
+      // Depth of the hit along the view axis, then where the offset ray reaches that depth.
+      const depth = -((hit.point[0] - a.eye[0]) * f[0] + (hit.point[1] - a.eye[1]) * f[1] + (hit.point[2] - a.eye[2]) * f[2]);
+      const along = (r: { eye: Vec3; dir: Vec3 }) => {
+        const k = depth / Math.max(1e-6, -(r.dir[0] * f[0] + r.dir[1] * f[1] + r.dir[2] * f[2]));
+        return [r.eye[0] + r.dir[0] * k, r.eye[1] + r.dir[1] * k, r.eye[2] + r.dir[2] * k];
+      };
+      const p = along(a), q = along(b);
+      const mm = Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]);
+      return mm > 0 ? 20 / mm : 0;
+    };
+    const pxPerMmRef = useRef(pxPerMmAt);
+    pxPerMmRef.current = pxPerMmAt;
+    const brushRingRef = useRef<HTMLDivElement | null>(null);
     const paintPickRef = useRef(paintPickAt);
     paintPickRef.current = paintPickAt;
     const painting = () => propsRef.current.manipulate === "paint" && !!propsRef.current.paintTools;
@@ -352,6 +376,24 @@ export const ThumbnailViewport = forwardRef<ThumbnailViewportHandle, ThumbnailVi
     useEffect(() => {
       const canvas = canvasRef.current;
       if (!canvas) return;
+      // Brush stroke state (Paint mode, Brush tool).
+      let brushFrame = 0;
+      let brushPending: { x: number; y: number; shiftKey: boolean } | null = null;
+      let brushLast: { x: number; y: number } | null = null;
+      /** Brush cursor ring: sized from the brush radius at the hit, hidden off the model. */
+      const placeRing = (clientX: number, clientY: number, hit: PaintHit | null) => {
+        const ring = brushRingRef.current;
+        const brush = painting() ? propsRef.current.paintTools?.brush : undefined;
+        if (!ring) return;
+        const scale = hit && brush ? pxPerMmRef.current(clientX, clientY, hit) : 0;
+        if (!hit || !brush || !(scale > 0)) { ring.style.display = "none"; return; }
+        const rect = canvas.getBoundingClientRect();
+        const r = Math.max(3, brush.radiusMm * scale);
+        ring.style.display = "block";
+        ring.style.width = ring.style.height = `${r * 2}px`;
+        ring.style.left = `${clientX - rect.left - r}px`;
+        ring.style.top = `${clientY - rect.top - r}px`;
+      };
       const stop = bindViewportGestures(canvas, {
         camera: () => camRef.current,
         bounds: () => visibleBounds(),
@@ -387,6 +429,45 @@ export const ThumbnailViewport = forwardRef<ThumbnailViewportHandle, ThumbnailVi
           }
         },
         redraw: () => redrawRef.current(),
+        brushStart: (event) => {
+          const brush = painting() ? propsRef.current.paintTools?.brush : undefined;
+          if (!brush) return false;
+          const hit = paintPickRef.current(event.clientX, event.clientY);
+          if (!hit) return false; // a drag from the background still rotates
+          brushLast = { x: event.clientX, y: event.clientY };
+          brush.onStroke("start", hit, { shiftKey: event.shiftKey });
+          brush.onStroke("move", hit, { shiftKey: event.shiftKey });
+          placeRing(event.clientX, event.clientY, hit);
+          return true;
+        },
+        brushMove: (event) => {
+          brushPending = { x: event.clientX, y: event.clientY, shiftKey: event.shiftKey };
+          if (brushFrame) return;
+          brushFrame = window.requestAnimationFrame(() => {
+            brushFrame = 0;
+            const to = brushPending;
+            const brush = propsRef.current.paintTools?.brush;
+            if (!to || !brush || !painting()) return;
+            // Fill in fast drags: a few picks along the path since the last frame.
+            const from = brushLast || to;
+            const dist = Math.hypot(to.x - from.x, to.y - from.y);
+            const steps = Math.max(1, Math.min(4, Math.ceil(dist / 12)));
+            let last: PaintHit | null = null;
+            for (let i = 1; i <= steps; i++) {
+              const x = from.x + ((to.x - from.x) * i) / steps, y = from.y + ((to.y - from.y) * i) / steps;
+              const hit = paintPickRef.current(x, y);
+              if (hit) { brush.onStroke("move", hit, { shiftKey: to.shiftKey }); last = hit; }
+            }
+            brushLast = { x: to.x, y: to.y };
+            placeRing(to.x, to.y, last);
+          });
+        },
+        brushEnd: () => {
+          if (brushFrame) { window.cancelAnimationFrame(brushFrame); brushFrame = 0; }
+          brushPending = null;
+          brushLast = null;
+          propsRef.current.paintTools?.brush?.onStroke("end", null, { shiftKey: false });
+        },
         onTap: (event) => {
           if (painting()) {
             if (!event) return;
@@ -425,10 +506,12 @@ export const ThumbnailViewport = forwardRef<ThumbnailViewportHandle, ThumbnailVi
           const hit = paintPickRef.current(paintHoverPt.x, paintHoverPt.y);
           paintHovering = !!hit;
           propsRef.current.paintTools?.onHover(hit);
+          placeRing(paintHoverPt.x, paintHoverPt.y, hit);
         });
       };
       const onHoverMove = (event: PointerEvent) => {
         if (painting()) { onPaintHover(event); return; }
+        placeRing(0, 0, null);
         if (paintHovering) { paintHovering = false; propsRef.current.paintTools?.onHover(null); canvas.style.cursor = "grab"; }
         if (!propsRef.current.onPartClick || event.pointerType === "touch") return;
         if (event.buttons !== 0) { setHover(null); return; }
@@ -444,6 +527,7 @@ export const ThumbnailViewport = forwardRef<ThumbnailViewportHandle, ThumbnailVi
         setHover(null);
         paintHoverPt = null;
         if (paintHovering) { paintHovering = false; propsRef.current.paintTools?.onHover(null); }
+        placeRing(0, 0, null);
       };
       canvas.addEventListener("pointermove", onHoverMove);
       canvas.addEventListener("pointerleave", onHoverLeave);
@@ -458,6 +542,7 @@ export const ThumbnailViewport = forwardRef<ThumbnailViewportHandle, ThumbnailVi
         canvas.removeEventListener("pointerleave", onHoverLeave);
         if (hoverFrame) window.cancelAnimationFrame(hoverFrame);
         if (paintHoverFrame) window.cancelAnimationFrame(paintHoverFrame);
+        if (brushFrame) window.cancelAnimationFrame(brushFrame);
         observer.disconnect();
         if (frameRef.current) window.cancelAnimationFrame(frameRef.current);
         frameRef.current = 0; // else a cancelled frame id blocks every later redraw (StrictMode remount)
@@ -474,6 +559,11 @@ export const ThumbnailViewport = forwardRef<ThumbnailViewportHandle, ThumbnailVi
           aria-label={`3D product viewport. ${VIEWPORT_HINT}`}
           title={VIEWPORT_HINT}
           style={{ width: "100%", height: "100%", display: "block", touchAction: "none", cursor: "grab", outline: "none" }}
+        />
+        <div
+          ref={brushRingRef}
+          aria-hidden="true"
+          style={{ position: "absolute", display: "none", pointerEvents: "none", borderRadius: "50%", border: "1.5px solid rgba(255,255,255,0.95)", boxShadow: "0 0 0 1px rgba(10,132,255,0.9), 0 0 3px rgba(0,0,0,0.4)", zIndex: 1 }}
         />
         {props.manipulate === "paint" && props.paintTools?.panel && (
           <div style={{ position: "absolute", top: props.paintPanelTop ?? 10, left: 10, zIndex: 2, maxHeight: `calc(100% - ${(props.paintPanelTop ?? 10) + 60}px)`, overflow: "auto" }}>

@@ -8,6 +8,8 @@
  * Saved as catalog/<productId>/parts/part_paint.json:
  *   { version: 1, parts: { <partId>: { strokes: [{ mode, tolerance, color, seeds: [{ tri, point, normal }] }], mesh } } }
  * Strokes replay in order. `color` is "#RRGGBB", or "" for "Part color" (removes paint).
+ * Mode "surface" is the panel's Smart fill; a Brush drag is saved as a "triangle" stroke with
+ * one seed per brushed triangle, so older copies of the app still read it.
  * `mesh` (triangle count, bounds, hash) tells a later load whether seed triangle indices
  * still point at the same triangles.
  */
@@ -26,7 +28,7 @@ export interface PaintSeed {
 
 export interface PaintStroke {
   mode: PaintMode;
-  /** Degrees: Face = max angle to the clicked triangle, Surface = max crease between neighbours. */
+  /** Degrees: Face = max angle to the clicked triangle, Surface (Smart fill) = max angle between neighbours. */
   tolerance: number;
   /** "#RRGGBB", or "" to put the part color back. */
   color: string;
@@ -51,11 +53,26 @@ export interface PartPaintFile {
 
 /** Face mode: neighbours within this angle of the clicked triangle's normal (coplanar). */
 export const FACE_TOLERANCE_DEG = 1;
-/** Surface mode: spread across edges with a crease up to this (the renderer's shading groups). */
+/** Surface strokes saved without a tolerance replay with this crease limit (older files). */
 export const SURFACE_CREASE_DEG = 35;
+/** Smart fill (saved as mode "surface"): default, smallest and largest edge angle. */
+export const SMART_FILL_DEFAULT_DEG = 30;
+export const SMART_FILL_MIN_DEG = 5;
+export const SMART_FILL_MAX_DEG = 90;
+/** Brush: default, smallest and largest radius in millimetres. */
+export const BRUSH_RADIUS_DEFAULT_MM = 4;
+export const BRUSH_RADIUS_MIN_MM = 0.5;
+export const BRUSH_RADIUS_MAX_MM = 30;
 /** Re-import: a seed snaps to the nearest triangle whose normal is within this angle. */
 export const SNAP_NORMAL_DEG = 10;
+/** Float slack on angle limits, so a 12-sided cylinder (exactly 30° edges) fills at 30°. */
+const ANGLE_SLACK_DEG = 0.05;
+/** Corners closer than this fraction of the part's diagonal are the same point. */
+const WELD_FRACTION = 1e-5;
+/** Open edges above this count skip T-junction stitching (keeps huge broken meshes fast). */
+const MAX_OPEN_EDGES = 200000;
 
+/** Tolerance a stroke replays with when the saved file has none. */
 export function defaultTolerance(mode: PaintMode): number {
   return mode === "surface" ? SURFACE_CREASE_DEG : FACE_TOLERANCE_DEG;
 }
@@ -66,7 +83,13 @@ export interface MeshTopology {
   triCount: number;
   /** Unit face normals, 3 per triangle (0,0,0 for degenerate triangles). */
   normals: Float32Array;
+  /** 1 when the triangle has a usable normal (non-zero area). */
   valid: Uint8Array;
+  /**
+   * 1 for needle or zero-area triangles: their normal is noise, so a fill passes through them
+   * (judging the next triangle against the one it came from) instead of stopping there.
+   */
+  weak: Uint8Array;
   /** CSR: neighbours of triangle t across shared (welded) edges are nbr[start[t]..start[t+1]). */
   start: Int32Array;
   nbr: Int32Array;
@@ -102,7 +125,141 @@ function faceNormals(positions: ArrayLike<number>, idx: ArrayLike<number>): { no
   return { normals, valid };
 }
 
-/** Triangle adjacency across shared edges, with coincident corners welded (STL repeats them). */
+/**
+ * Welds corners within `eps` of each other (STL repeats every corner, and CAD exports can
+ * write the same corner with slightly different floats on each face). Grid cells are 4 eps
+ * wide; a corner near a cell wall also checks the cell next door, so two copies of a point
+ * never miss each other because they round to different cells.
+ */
+function weldCorners(positions: ArrayLike<number>, minX: number, minY: number, minZ: number, span: number, eps: number): { weldOf: Int32Array; welded: number; rep: Int32Array } {
+  const vtx = Math.floor(positions.length / 3);
+  const cell = eps * 4;
+  const inv = 1 / cell;
+  const N = Math.ceil(span * inv) + 3;
+  const buckets = new Map<number, number[]>();
+  const weldOf = new Int32Array(vtx);
+  const rep = new Int32Array(vtx);
+  const eps2 = eps * eps;
+  let welded = 0;
+  const near = [0, 0, 0], lo = [0, 0, 0], hi = [0, 0, 0];
+  for (let v = 0; v < vtx; v++) {
+    const x = positions[v * 3], y = positions[v * 3 + 1], z = positions[v * 3 + 2];
+    const f = [(x - minX) * inv + 1, (y - minY) * inv + 1, (z - minZ) * inv + 1];
+    for (let a = 0; a < 3; a++) {
+      near[a] = Math.floor(f[a]);
+      const frac = f[a] - near[a];
+      lo[a] = frac < 0.25 ? -1 : 0;
+      hi[a] = frac > 0.75 ? 1 : 0;
+    }
+    let found = -1;
+    for (let dx = lo[0]; dx <= hi[0] && found < 0; dx++)
+      for (let dy = lo[1]; dy <= hi[1] && found < 0; dy++)
+        for (let dz = lo[2]; dz <= hi[2] && found < 0; dz++) {
+          const list = buckets.get(((near[0] + dx) * N + near[1] + dy) * N + near[2] + dz);
+          if (!list) continue;
+          for (const r of list) {
+            const ex = positions[r * 3] - x, ey = positions[r * 3 + 1] - y, ez = positions[r * 3 + 2] - z;
+            if (ex * ex + ey * ey + ez * ez <= eps2) { found = r; break; }
+          }
+        }
+    if (found >= 0) { weldOf[v] = weldOf[found]; continue; }
+    weldOf[v] = welded;
+    rep[welded++] = v;
+    const key = (near[0] * N + near[1]) * N + near[2];
+    const list = buckets.get(key);
+    if (list) list.push(v); else buckets.set(key, [v]);
+  }
+  return { weldOf, welded, rep };
+}
+
+/**
+ * Open edges that run along another open edge (a T-junction: one side of a seam split into
+ * more pieces than the other, common where a fillet meets a flat face in CAD exports). Returns
+ * triangle pairs to treat as neighbours.
+ */
+function stitchTJunctions(
+  open: Array<{ a: number; b: number; tri: number }>,
+  wpos: Float64Array,
+  span: number,
+  eps: number
+): Array<[number, number]> {
+  if (open.length < 2 || open.length > MAX_OPEN_EDGES) return [];
+  let total = 0;
+  for (const e of open) total += Math.hypot(wpos[e.b * 3] - wpos[e.a * 3], wpos[e.b * 3 + 1] - wpos[e.a * 3 + 1], wpos[e.b * 3 + 2] - wpos[e.a * 3 + 2]);
+  const h = Math.max(total / open.length, span / 1e5, 1e-9);
+  const inv = 1 / h;
+  const N = Math.ceil(span * inv) + 5;
+  const cellOf = (x: number, y: number, z: number) => [Math.floor(x * inv) + 2, Math.floor(y * inv) + 2, Math.floor(z * inv) + 2];
+  // Open-edge corners: grid cell -> corners, corner -> open edges.
+  const grid = new Map<number, number[]>();
+  const edgesAt = new Map<number, number[]>();
+  for (let i = 0; i < open.length; i++) {
+    for (const v of [open[i].a, open[i].b]) {
+      let list = edgesAt.get(v);
+      if (!list) {
+        list = [];
+        edgesAt.set(v, list);
+        const c = cellOf(wpos[v * 3], wpos[v * 3 + 1], wpos[v * 3 + 2]);
+        const key = (c[0] * N + c[1]) * N + c[2];
+        const g = grid.get(key);
+        if (g) g.push(v); else grid.set(key, [v]);
+      }
+      list.push(i);
+    }
+  }
+  const tol = eps * 4;
+  const tol2 = tol * tol;
+  const pairs: Array<[number, number]> = [];
+  const seenPair = new Set<string>();
+  const offLine = (ax: number, ay: number, az: number, dx: number, dy: number, dz: number, v: number) => {
+    const px = wpos[v * 3] - ax, py = wpos[v * 3 + 1] - ay, pz = wpos[v * 3 + 2] - az;
+    const t = px * dx + py * dy + pz * dz;
+    return { t, d2: px * px + py * py + pz * pz - t * t };
+  };
+  for (let i = 0; i < open.length; i++) {
+    const e = open[i];
+    const ax = wpos[e.a * 3], ay = wpos[e.a * 3 + 1], az = wpos[e.a * 3 + 2];
+    let dx = wpos[e.b * 3] - ax, dy = wpos[e.b * 3 + 1] - ay, dz = wpos[e.b * 3 + 2] - az;
+    const L = Math.hypot(dx, dy, dz);
+    if (!(L > tol)) continue;
+    dx /= L; dy /= L; dz /= L;
+    const checked = new Set<number>();
+    const steps = Math.min(4096, Math.ceil(L / h));
+    for (let s = 0; s <= steps; s++) {
+      const k = (s / steps) * L;
+      const c = cellOf(ax + dx * k, ay + dy * k, az + dz * k);
+      for (let ox = -1; ox <= 1; ox++) for (let oy = -1; oy <= 1; oy++) for (let oz = -1; oz <= 1; oz++) {
+        const list = grid.get(((c[0] + ox) * N + c[1] + oy) * N + c[2] + oz);
+        if (!list) continue;
+        for (const v of list) {
+          if (v === e.a || v === e.b || checked.has(v)) continue;
+          checked.add(v);
+          const p = offLine(ax, ay, az, dx, dy, dz, v);
+          if (p.t <= tol || p.t >= L - tol || p.d2 > tol2) continue;
+          // v sits inside edge e: join e's triangle to open edges at v that run along e.
+          for (const j of edgesAt.get(v) || []) {
+            if (j === i) continue;
+            const f = open[j];
+            const w = f.a === v ? f.b : f.a;
+            if (offLine(ax, ay, az, dx, dy, dz, w).d2 > tol2) continue;
+            if (f.tri === e.tri) continue;
+            const key = e.tri < f.tri ? `${e.tri},${f.tri}` : `${f.tri},${e.tri}`;
+            if (seenPair.has(key)) continue;
+            seenPair.add(key);
+            pairs.push([e.tri, f.tri]);
+          }
+        }
+      }
+    }
+  }
+  return pairs;
+}
+
+/**
+ * Triangle adjacency across shared edges. Coincident corners are welded (STL repeats them,
+ * CAD exports may differ in the last float bits), and T-junction seams are stitched, so a fill
+ * crosses seams the mesh file doesn't share.
+ */
 export function meshTopology(positions: ArrayLike<number>, indices?: ArrayLike<number> | null): MeshTopology {
   const pKey = positions as unknown as object;
   const iKey = (indices && indices.length >= 3 ? indices : NO_INDICES) as object;
@@ -116,7 +273,6 @@ export function meshTopology(positions: ArrayLike<number>, indices?: ArrayLike<n
   const vtx = Math.floor(positions.length / 3);
   const { normals, valid } = faceNormals(positions, idx);
 
-  // Weld: quantized corner -> welded id (same tolerance idea as the renderer's weld).
   let minX = Infinity, minY = Infinity, minZ = Infinity, maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
   for (let i = 0; i + 2 < positions.length; i += 3) {
     const x = positions[i], y = positions[i + 1], z = positions[i + 2];
@@ -124,22 +280,40 @@ export function meshTopology(positions: ArrayLike<number>, indices?: ArrayLike<n
     if (x > maxX) maxX = x; if (y > maxY) maxY = y; if (z > maxZ) maxZ = z;
   }
   const span = Math.max(1e-6, Math.hypot(maxX - minX, maxY - minY, maxZ - minZ));
-  const q = 1 / (span * 1e-5);
-  const weldOf = new Int32Array(vtx);
-  const keyToId = new Map<string, number>();
-  let welded = 0;
-  for (let v = 0; v < vtx; v++) {
-    const key = `${Math.round(positions[v * 3] * q)},${Math.round(positions[v * 3 + 1] * q)},${Math.round(positions[v * 3 + 2] * q)}`;
-    let id = keyToId.get(key);
-    if (id === undefined) { id = welded++; keyToId.set(key, id); }
-    weldOf[v] = id;
+  const eps = span * WELD_FRACTION;
+  const { weldOf, welded, rep } = weldCorners(positions, minX, minY, minZ, span, eps);
+  const wpos = new Float64Array(welded * 3);
+  for (let w = 0; w < welded; w++) {
+    wpos[w * 3] = positions[rep[w] * 3] - minX;
+    wpos[w * 3 + 1] = positions[rep[w] * 3 + 1] - minY;
+    wpos[w * 3 + 2] = positions[rep[w] * 3 + 2] - minZ;
+  }
+
+  // Needle and zero-area triangles: height under the weld distance means the normal is noise.
+  const weak = new Uint8Array(triCount);
+  const inMesh = new Uint8Array(triCount);
+  for (let t = 0; t < triCount; t++) {
+    const ia = idx[t * 3], ib = idx[t * 3 + 1], ic = idx[t * 3 + 2];
+    if (ia >= vtx || ib >= vtx || ic >= vtx) continue;
+    const wa = weldOf[ia], wb = weldOf[ib], wc = weldOf[ic];
+    if (wa === wb && wb === wc) continue; // a point, not a triangle
+    inMesh[t] = 1;
+    if (!valid[t]) { weak[t] = 1; continue; }
+    let longest = 0;
+    for (const [p, q] of [[ia, ib], [ib, ic], [ic, ia]]) {
+      longest = Math.max(longest, Math.hypot(positions[q * 3] - positions[p * 3], positions[q * 3 + 1] - positions[p * 3 + 1], positions[q * 3 + 2] - positions[p * 3 + 2]));
+    }
+    const ux = positions[ib * 3] - positions[ia * 3], uy = positions[ib * 3 + 1] - positions[ia * 3 + 1], uz = positions[ib * 3 + 2] - positions[ia * 3 + 2];
+    const vx = positions[ic * 3] - positions[ia * 3], vy = positions[ic * 3 + 1] - positions[ia * 3 + 1], vz = positions[ic * 3 + 2] - positions[ia * 3 + 2];
+    const twiceArea = Math.hypot(uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx);
+    if (longest > 0 && twiceArea / longest < eps) weak[t] = 1;
   }
 
   // Edge -> triangles.
   const edgeTris = new Map<number, number[]>();
   const W = welded + 1;
   for (let t = 0; t < triCount; t++) {
-    if (!valid[t]) continue;
+    if (!inMesh[t]) continue;
     for (let k = 0; k < 3; k++) {
       const a = weldOf[idx[t * 3 + k]], b = weldOf[idx[t * 3 + ((k + 1) % 3)]];
       if (a === b) continue;
@@ -148,11 +322,16 @@ export function meshTopology(positions: ArrayLike<number>, indices?: ArrayLike<n
       if (list) list.push(t); else edgeTris.set(key, [t]);
     }
   }
+  const open: Array<{ a: number; b: number; tri: number }> = [];
+  for (const [key, list] of edgeTris) if (list.length === 1) open.push({ a: Math.floor(key / W), b: key % W, tri: list[0] });
+  const extra = stitchTJunctions(open, wpos, span, eps);
+
   const counts = new Int32Array(triCount + 1);
   for (const list of edgeTris.values()) {
     if (list.length < 2) continue;
     for (const t of list) counts[t + 1] += list.length - 1;
   }
+  for (const [t, u] of extra) { counts[t + 1]++; counts[u + 1]++; }
   for (let t = 0; t < triCount; t++) counts[t + 1] += counts[t];
   const fill = counts.slice(0, triCount);
   const nbr = new Int32Array(counts[triCount]);
@@ -160,31 +339,90 @@ export function meshTopology(positions: ArrayLike<number>, indices?: ArrayLike<n
     if (list.length < 2) continue;
     for (const t of list) for (const u of list) if (u !== t) nbr[fill[t]++] = u;
   }
-  const topo: MeshTopology = { triCount, normals, valid, start: counts, nbr };
+  for (const [t, u] of extra) { nbr[fill[t]++] = u; nbr[fill[u]++] = t; }
+  const topo: MeshTopology = { triCount, normals, valid, weak, start: counts, nbr };
   inner.set(iKey, topo);
   return topo;
 }
 
-/** Triangles a click on `seedTri` selects in the given mode. */
+/**
+ * Triangles a click on `seedTri` selects in the given mode.
+ *
+ * - Face: neighbours within `toleranceDeg` of the CLICKED triangle (one flat face).
+ * - Surface ("Smart fill" in the panel): flood fill that compares each triangle with the
+ *   NEIGHBOUR it is reached from, crossing an edge only when the angle between the two normals
+ *   is at most `toleranceDeg`. It follows smooth curves (a cylinder's side, a fillet) and stops
+ *   at sharper edges.
+ * - Triangle: just the clicked triangle.
+ */
 export function regionFor(topo: MeshTopology, seedTri: number, mode: PaintMode, toleranceDeg: number): number[] {
   if (seedTri < 0 || seedTri >= topo.triCount || !topo.valid[seedTri]) return [];
   if (mode === "triangle") return [seedTri];
   const n = topo.normals;
-  const cosTol = Math.cos((Math.max(0, Math.min(180, toleranceDeg)) * Math.PI) / 180) - 1e-7;
-  const sx = n[seedTri * 3], sy = n[seedTri * 3 + 1], sz = n[seedTri * 3 + 2];
+  const tol = Math.max(0, Math.min(180, isFinite(toleranceDeg) ? toleranceDeg : 0));
+  const cosTol = Math.cos((Math.min(180, tol + ANGLE_SLACK_DEG) * Math.PI) / 180);
+  const seen = new Uint8Array(topo.triCount);
+  // ref[t]: the triangle whose normal t's neighbours are judged against (t itself, or for a
+  // weak triangle the one the fill came from; Face mode always uses the clicked triangle).
+  const ref = new Int32Array(topo.triCount);
+  const out: number[] = [seedTri];
+  seen[seedTri] = 1;
+  ref[seedTri] = seedTri;
+  for (let head = 0; head < out.length; head++) {
+    const t = out[head];
+    const r = mode === "face" ? seedTri : ref[t];
+    const rx = n[r * 3], ry = n[r * 3 + 1], rz = n[r * 3 + 2];
+    for (let k = topo.start[t]; k < topo.start[t + 1]; k++) {
+      const u = topo.nbr[k];
+      if (seen[u]) continue;
+      if (topo.weak[u]) {
+        seen[u] = 1;
+        ref[u] = r;
+        out.push(u);
+        continue;
+      }
+      if (!topo.valid[u]) continue;
+      if (n[u * 3] * rx + n[u * 3 + 1] * ry + n[u * 3 + 2] * rz < cosTol) continue;
+      seen[u] = 1;
+      ref[u] = u;
+      out.push(u);
+    }
+  }
+  return out;
+}
+
+/**
+ * Brush: triangles connected to `seedTri` that touch a ball of `radiusMm` around `point`.
+ * With `viewDir` (the camera ray), triangles facing away are skipped so a brush never paints
+ * the hidden back of a thin wall.
+ */
+export function brushRegion(
+  positions: ArrayLike<number>,
+  indices: ArrayLike<number> | null | undefined,
+  seedTri: number,
+  point: Vec3Tuple,
+  radiusMm: number,
+  viewDir?: Vec3Tuple | null
+): number[] {
+  const topo = meshTopology(positions, indices);
+  if (seedTri < 0 || seedTri >= topo.triCount || !topo.valid[seedTri]) return [];
+  const idx = triIndexArray(positions, indices);
+  const n = topo.normals;
+  const r2 = Math.max(0, radiusMm) ** 2;
+  const [px, py, pz] = point;
+  const corner = (v: number) => [positions[v * 3], positions[v * 3 + 1], positions[v * 3 + 2]];
   const seen = new Uint8Array(topo.triCount);
   const out: number[] = [seedTri];
   seen[seedTri] = 1;
   for (let head = 0; head < out.length; head++) {
     const t = out[head];
-    // Face: compare with the clicked triangle (stays coplanar). Surface: with the neighbour
-    // it spreads from (crosses gentle creases, stops at sharp edges).
-    const rx = mode === "face" ? sx : n[t * 3], ry = mode === "face" ? sy : n[t * 3 + 1], rz = mode === "face" ? sz : n[t * 3 + 2];
     for (let k = topo.start[t]; k < topo.start[t + 1]; k++) {
       const u = topo.nbr[k];
-      if (seen[u] || !topo.valid[u]) continue;
-      if (n[u * 3] * rx + n[u * 3 + 1] * ry + n[u * 3 + 2] * rz < cosTol) continue;
+      if (seen[u]) continue;
       seen[u] = 1;
+      if (!topo.valid[u] && !topo.weak[u]) continue;
+      if (viewDir && !topo.weak[u] && n[u * 3] * viewDir[0] + n[u * 3 + 1] * viewDir[1] + n[u * 3 + 2] * viewDir[2] > 0.05) continue;
+      if (closestPointDist2(px, py, pz, corner(idx[u * 3]), corner(idx[u * 3 + 1]), corner(idx[u * 3 + 2])) > r2) continue;
       out.push(u);
     }
   }
