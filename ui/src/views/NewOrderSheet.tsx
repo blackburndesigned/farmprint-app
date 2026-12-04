@@ -20,7 +20,7 @@ import { modKey } from "../platform";
  * the preview and are written onto the order.
  */
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { askConfirm } from "../uiFeedback";
+import { askConfirm, notifyError } from "../uiFeedback";
 import { invoke } from "../tauriInvoke";
 import { useShopSettings } from "../settingsStore";
 import { CatalogPart, FilamentSwatch, Order, Product, ShopSnapshot } from "../types";
@@ -40,6 +40,16 @@ import {
   shippingCents,
   startedByPart,
 } from "./orderEditDraft";
+import { FilamentSwatchForm } from "../components/FilamentSwatchForm";
+import {
+  ORDER_SWATCH_DEFAULTS,
+  addedFilament,
+  assignFilamentToLine,
+  filamentFormSuggestions,
+  pickerTargetPartIds,
+  swatchInvokeArgs,
+  useFilamentSwatchForm,
+} from "../filamentSwatchForm";
 
 /** One created order line's own picture. Persist per order line, locally only. */
 export interface NewOrderLineThumbnail {
@@ -96,9 +106,11 @@ export const NewOrderSheet: React.FC<{
   onCreated: (snap: ShopSnapshot, message: string) => void;
   /** Called after Create Order with each new line's picture + camera (before onCreated). */
   onOrderThumbnails?: (items: NewOrderLineThumbnail[]) => void | Promise<void>;
+  /** Keep the shop snapshot in sync when a filament is added from this window. */
+  onSnapshot?: (s: ShopSnapshot) => void;
   /** Edit this order instead of making a new one (title "Edit Order #code", Save Changes). */
   editOrder?: Order | null;
-}> = ({ snapshot, onClose, onCreated, onOrderThumbnails, editOrder = null }) => {
+}> = ({ snapshot, onClose, onCreated, onOrderThumbnails, onSnapshot, editOrder = null }) => {
   const filaments = snapshot.filaments;
   const filamentById = useMemo(() => new Map(filaments.map((f) => [f.id, f])), [filaments]);
   const isEdit = !!editOrder;
@@ -137,6 +149,9 @@ export const NewOrderSheet: React.FC<{
   const [anchor, setAnchor] = useState<number | null>(null);
   const [pickerPartId, setPickerPartId] = useState<string | null>(null);
   const [showPickerForSelection, setShowPickerForSelection] = useState(false);
+  const [addingFilament, setAddingFilament] = useState(false);
+  const [addingFilamentBusy, setAddingFilamentBusy] = useState(false);
+  const addForm = useFilamentSwatchForm(ORDER_SWATCH_DEFAULTS);
   const [validationError, setValidationError] = useState<string | null>(null);
   const [randomizeEachUnitOrder, setRandomizeEachUnitOrder] = useState(true);
   const [showBurstConfirm, setShowBurstConfirm] = useState(false);
@@ -269,18 +284,35 @@ export const NewOrderSheet: React.FC<{
   };
 
   const applyFilament = (f: FilamentSwatch) => {
-    const ids = showPickerForSelection || (pickerPartId === null && selectedPartIds.size > 1)
-      ? [...selectedPartIds]
-      : pickerPartId ? [pickerPartId] : [...selectedPartIds];
-    updateActive((l) => {
-      const pf = { ...l.partFilaments };
-      const ph = { ...l.previewHex };
-      for (const id of ids) { pf[id] = f.id; ph[id] = f.hex; }
-      return { ...l, partFilaments: pf, previewHex: ph };
-    });
+    const ids = pickerTargetPartIds(pickerPartId, selectedPartIds, showPickerForSelection);
+    updateActive((l) => assignFilamentToLine(l, f, ids));
     if (pickerPartId && selectedPartIds.size <= 1) setSelectedPartIds(new Set([pickerPartId]));
     setPickerPartId(null);
     setShowPickerForSelection(false);
+    setAddingFilament(false);
+  };
+
+  const closeFilamentPicker = () => {
+    setPickerPartId(null);
+    setShowPickerForSelection(false);
+    setAddingFilament(false);
+    addForm.reset(ORDER_SWATCH_DEFAULTS);
+  };
+
+  const saveNewFilament = async () => {
+    if (!addForm.canSubmit || addingFilamentBusy) return;
+    setAddingFilamentBusy(true);
+    try {
+      const next = await invoke<ShopSnapshot>("add_filament_swatch", swatchInvokeArgs(addForm.values, "order"));
+      onSnapshot?.(next);
+      const added = addedFilament(filaments, next.filaments, addForm.values.name);
+      if (added) applyFilament(added);
+      addForm.reset(ORDER_SWATCH_DEFAULTS);
+    } catch (e) {
+      notifyError(`${addForm.values.name.trim()} was not added`, e);
+    } finally {
+      setAddingFilamentBusy(false);
+    }
   };
 
   /** Swift product.defaultMaterial: the React Product has no such field, so use the
@@ -639,31 +671,66 @@ export const NewOrderSheet: React.FC<{
     return [...m.entries()].sort((a, b) => Number(isPref(b[0], b[1])) - Number(isPref(a[0], a[1])));
   }, [filaments, product, filamentById]);
 
+  const { brandSuggestions, vendorSuggestions } = useMemo(
+    () => filamentFormSuggestions(filaments),
+    [filaments]
+  );
+
   const filamentPanel = (
     <div style={{ display: "flex", flexDirection: "column", height: "100%", background: "rgba(255,255,255,0.02)" }}>
       <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "12px 16px", borderBottom: "1px solid rgba(255,255,255,0.08)" }}>
-        <div style={{ fontSize: 14, fontWeight: 700 }}>{pickerTitle}</div>
-        <button className="fp-btn" onClick={() => { setPickerPartId(null); setShowPickerForSelection(false); }}>Cancel</button>
+        <div style={{ fontSize: 14, fontWeight: 700 }}>{addingFilament ? "Add filament" : pickerTitle}</div>
+        <button className="fp-btn" onClick={closeFilamentPicker}>Cancel</button>
       </div>
-      <div style={{ overflowY: "auto", padding: 12 }}>
-        {grouped.length === 0 && <div style={caption}>The filament library is empty.</div>}
-        {grouped.map(([group, list]) => (
-          <div key={group} style={{ marginBottom: 12 }}>
-            <div style={{ ...caption, fontWeight: 600, marginBottom: 6 }}>{group}</div>
-            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(120px, 1fr))", gap: 6 }}>
-              {list.map((f) => (
-                <button key={f.id} onClick={() => applyFilament(f)} title={`${f.brand} ${f.material} ${f.name}`}
-                  style={{ display: "flex", alignItems: "center", gap: 6, padding: "5px 7px", borderRadius: 7, cursor: "pointer", fontSize: 12, color: "inherit", textAlign: "left",
-                    background: f.id === pickerSelectionId ? "rgba(10,132,255,0.22)" : "rgba(255,255,255,0.05)",
-                    border: f.id === pickerSelectionId ? "1.5px solid #0a84ff" : "1px solid rgba(255,255,255,0.08)" }}>
-                  <span style={{ width: 16, height: 16, borderRadius: 8, background: f.hex, border: "1px solid rgba(255,255,255,0.3)", flex: "none" }} />
-                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{f.name}</span>
-                </button>
-              ))}
+      {addingFilament ? (
+        <div style={{ overflowY: "auto", padding: 16 }}>
+          <div style={{ ...caption, marginBottom: 12 }}>Added to the filament library and assigned to the selected parts.</div>
+          <FilamentSwatchForm
+            values={addForm.values}
+            onChange={addForm.setValues}
+            onSubmit={() => void saveNewFilament()}
+            onCancel={() => { setAddingFilament(false); addForm.reset(ORDER_SWATCH_DEFAULTS); }}
+            brandSuggestions={brandSuggestions}
+            vendorSuggestions={vendorSuggestions}
+            idPrefix="fp-filament-order"
+            submitLabel="Add"
+            layout="stack"
+            submitDisabled={!addForm.canSubmit}
+            busy={addingFilamentBusy}
+          />
+        </div>
+      ) : (
+        <div style={{ overflowY: "auto", padding: 12, flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
+          {grouped.length === 0 && <div style={caption}>The filament library is empty.</div>}
+          {grouped.map(([group, list]) => (
+            <div key={group} style={{ marginBottom: 12 }}>
+              <div style={{ ...caption, fontWeight: 600, marginBottom: 6 }}>{group}</div>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fill, minmax(120px, 1fr))", gap: 6 }}>
+                {list.map((f) => (
+                  <button key={f.id} onClick={() => applyFilament(f)} title={`${f.brand} ${f.material} ${f.name}`}
+                    style={{ display: "flex", alignItems: "center", gap: 6, padding: "5px 7px", borderRadius: 7, cursor: "pointer", fontSize: 12, color: "inherit", textAlign: "left",
+                      background: f.id === pickerSelectionId ? "rgba(10,132,255,0.22)" : "rgba(255,255,255,0.05)",
+                      border: f.id === pickerSelectionId ? "1.5px solid #0a84ff" : "1px solid rgba(255,255,255,0.08)" }}>
+                    <span style={{ width: 16, height: 16, borderRadius: 8, background: f.hex, border: "1px solid rgba(255,255,255,0.3)", flex: "none" }} />
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{f.name}</span>
+                  </button>
+                ))}
+              </div>
             </div>
+          ))}
+          <div style={{ marginTop: "auto", paddingTop: 8, borderTop: "1px solid rgba(255,255,255,0.08)" }}>
+            <button
+              type="button"
+              className="fp-btn"
+              data-fp-add-filament="1"
+              onClick={() => { setAddingFilament(true); addForm.reset(ORDER_SWATCH_DEFAULTS); }}
+              style={{ width: "100%" }}
+            >
+              + Add Filament
+            </button>
           </div>
-        ))}
-      </div>
+        </div>
+      )}
     </div>
   );
 

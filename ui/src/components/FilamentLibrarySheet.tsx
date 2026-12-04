@@ -1,11 +1,18 @@
 import React, { useMemo, useState } from "react";
 import { invoke } from "../tauriInvoke";
-import { joinHexAlpha, splitHexAlpha, swatchBackground } from "../platform";
 import { FilamentSwatch, ShopSnapshot } from "../types";
+import { swatchBackground } from "../platform";
 import { confirmDeleteFilament, notifyError } from "../uiFeedback";
 import { X } from "lucide-react";
 import { Icon } from "../icons";
-import { displayBrand, displayVendor, suggestionValues } from "../filamentLabels";
+import { displayBrand, displayVendor } from "../filamentLabels";
+import { FilamentSwatchForm } from "./FilamentSwatchForm";
+import {
+  LIBRARY_SWATCH_DEFAULTS,
+  filamentFormSuggestions,
+  swatchInvokeArgs,
+  useFilamentSwatchForm,
+} from "../filamentSwatchForm";
 
 function vendorKey(vendor?: string | null): string {
   return (vendor || "").trim();
@@ -30,13 +37,7 @@ export const FilamentLibrarySheet: React.FC<{
   const [selectedVendor, setSelectedVendor] = useState<string>("All");
   const [selectedBrand, setSelectedBrand] = useState<string>("All");
   const [selectedMaterial, setSelectedMaterial] = useState<string>("All");
-  const [newName, setNewName] = useState("");
-  const [newBrand, setNewBrand] = useState("");
-  const [newVendor, setNewVendor] = useState("");
-  const [newMaterial, setNewMaterial] = useState("");
-  const [newHex, setNewHex] = useState("#FF8D28");
-  const [newCost, setNewCost] = useState("22.99");
-  const [newGrams, setNewGrams] = useState("1000");
+  const form = useFilamentSwatchForm(LIBRARY_SWATCH_DEFAULTS);
 
   const normalizedFilaments = useMemo(
     () =>
@@ -49,12 +50,8 @@ export const FilamentLibrarySheet: React.FC<{
     [snapshot.filaments]
   );
 
-  const brandSuggestions = useMemo(
-    () => suggestionValues(snapshot.filaments.map((f) => f.brand)).sort((a, b) => a.localeCompare(b)),
-    [snapshot.filaments]
-  );
-  const vendorSuggestions = useMemo(
-    () => suggestionValues(snapshot.filaments.map((f) => f.vendor)).sort((a, b) => a.localeCompare(b)),
+  const { brandSuggestions, vendorSuggestions } = useMemo(
+    () => filamentFormSuggestions(snapshot.filaments),
     [snapshot.filaments]
   );
 
@@ -99,21 +96,13 @@ export const FilamentLibrarySheet: React.FC<{
   );
 
   const handleAddSwatch = async () => {
-    if (!newName.trim()) return;
+    if (!form.canSubmit) return;
     try {
-      const next = await invoke<ShopSnapshot>("add_filament_swatch", {
-        name: newName.trim(),
-        brand: newBrand,
-        vendor: newVendor,
-        material: newMaterial.trim(),
-        hex: newHex.trim() || "#FF8D28",
-        cost_per_kg: parseFloat(newCost) || 22.99,
-        grams_remaining: parseFloat(newGrams) || 1000,
-      });
+      const next = await invoke<ShopSnapshot>("add_filament_swatch", swatchInvokeArgs(form.values, "library"));
       onSnapshot(next);
-      setNewName("");
+      form.setField("name", "");
     } catch (e) {
-      notifyError(`${newName.trim()} was not added`, e);
+      notifyError(`${form.values.name.trim()} was not added`, e);
     }
   };
 
@@ -386,81 +375,17 @@ export const FilamentLibrarySheet: React.FC<{
             flexWrap: "wrap",
           }}
         >
-          <input
-            type="color"
-            value={splitHexAlpha(newHex).rgb}
-            onChange={(e) => setNewHex(joinHexAlpha(e.target.value, splitHexAlpha(newHex).alpha))}
-            style={{ width: 34, height: 32, border: "none", background: "transparent" }}
+          <FilamentSwatchForm
+            values={form.values}
+            onChange={form.setValues}
+            onSubmit={() => void handleAddSwatch()}
+            brandSuggestions={brandSuggestions}
+            vendorSuggestions={vendorSuggestions}
+            idPrefix="fp-filament-lib"
+            submitLabel="+ Add Filament"
+            layout="bar"
+            submitDisabled={!form.canSubmit}
           />
-          <label title="Opacity, for translucent or clear filament" style={{ display: "flex", alignItems: "center", gap: 4, fontSize: 11, color: "rgba(235,235,245,0.7)" }}>
-            <span style={{ width: 16, height: 16, borderRadius: "50%", background: swatchBackground(newHex), border: "1px solid rgba(255,255,255,0.6)" }} />
-            <input
-              type="range"
-              min={5}
-              max={100}
-              value={Math.round(splitHexAlpha(newHex).alpha * 100)}
-              onChange={(e) => setNewHex(joinHexAlpha(newHex, Number(e.target.value) / 100))}
-              style={{ width: 70 }}
-            />
-            {Math.round(splitHexAlpha(newHex).alpha * 100)}%
-          </label>
-          <input
-            type="text"
-            placeholder="Color name (e.g. Cobalt Blue)"
-            value={newName}
-            onChange={(e) => setNewName(e.target.value)}
-            style={{ padding: "6px 10px", borderRadius: 8, width: 170 }}
-          />
-          <input
-            type="text"
-            list="fp-filament-brand-choices"
-            placeholder="Brand"
-            value={newBrand}
-            onChange={(e) => setNewBrand(e.target.value)}
-            style={{ padding: "6px 10px", borderRadius: 8, width: 130 }}
-          />
-          <datalist id="fp-filament-brand-choices">
-            {brandSuggestions.map((b) => (
-              <option key={b} value={b} />
-            ))}
-          </datalist>
-          <input
-            type="text"
-            list="fp-filament-vendor-choices"
-            placeholder="Vendor"
-            value={newVendor}
-            onChange={(e) => setNewVendor(e.target.value)}
-            style={{ padding: "6px 10px", borderRadius: 8, width: 130 }}
-          />
-          <datalist id="fp-filament-vendor-choices">
-            {vendorSuggestions.map((v) => (
-              <option key={v} value={v} />
-            ))}
-          </datalist>
-          <input
-            type="text"
-            placeholder="Material"
-            value={newMaterial}
-            onChange={(e) => setNewMaterial(e.target.value)}
-            style={{ padding: "6px 10px", borderRadius: 8, width: 130 }}
-          />
-          <input
-            type="number"
-            placeholder="$/kg"
-            value={newCost}
-            onChange={(e) => setNewCost(e.target.value)}
-            style={{ padding: "6px 10px", borderRadius: 8, width: 80 }}
-          />
-          <input
-            type="number"
-            placeholder="Grams"
-            value={newGrams}
-            onChange={(e) => setNewGrams(e.target.value)}
-            style={{ padding: "6px 10px", borderRadius: 8, width: 90 }}
-          />
-          <button type="button" className="fp-btn fp-btn-primary" onClick={handleAddSwatch}>
-            + Add Filament
-          </button>
         </div>
       </div>
     </div>

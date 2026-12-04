@@ -1020,6 +1020,7 @@ export default function App() {
             snapshot={snapshot}
             editOrder={editingOrder}
             onClose={() => { setShowNewOrderModal(false); setEditOrderId(null); }}
+            onSnapshot={setSnapshot}
             onCreated={(snap, msg) => {
               setSnapshot(snap);
               setShowNewOrderModal(false);
