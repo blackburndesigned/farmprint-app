@@ -5,6 +5,7 @@ import { toCatalogUrl } from "./catalogUrl";
 import type { FilamentSwatch, Product } from "./types";
 import { findProductPart, isPictureOnlyPart } from "./partRules";
 import { useOutlinedSrc } from "./thumbnailOutline";
+import { registerLineCatalog } from "./lineParts";
 
 /**
  * Base URL for catalog pictures/meshes. In the desktop app they live in the user's data
@@ -181,6 +182,7 @@ if (typeof window !== "undefined") {
 
 /** Registers the shop's products so their part flags and pictures resolve from data. */
 export function registerCatalogProducts(products: Product[], filaments: FilamentSwatch[] = []) {
+  registerLineCatalog(products, filaments);
   const hexById = new Map(filaments.map((f) => [f.id, f.hex]));
   for (const p of products || []) {
     if (!p?.id) continue;
@@ -819,6 +821,11 @@ export interface CompositePartColor {
   partName: string;
   colorHex: string;
   visible?: boolean;
+  /**
+   * Part left out of the order line: never drawn, not even as an ANDON ghost (unlike
+   * `visible: false`, which ANDON draws as a faint ghost of a part in another stage).
+   */
+  omitted?: boolean;
 }
 
 
@@ -907,7 +914,12 @@ const GHOST_HEX = "#8E8E93";
 const GHOST_ALPHA = 0.2;
 
 /** `ghost`: draw hidden parts ("" color) as faint grey instead of leaving them out. */
-function recolorColorway(pack: ColorwayPack, colorByIndex: Map<number, string>, ghost = false): HTMLCanvasElement {
+function recolorColorway(
+  pack: ColorwayPack,
+  colorByIndex: Map<number, string>,
+  ghost = false,
+  omittedSlots: ReadonlySet<number> = new Set()
+): HTMLCanvasElement {
   const n = pack.size;
   const c = document.createElement("canvas");
   c.width = n;
@@ -926,7 +938,7 @@ function recolorColorway(pack: ColorwayPack, colorByIndex: Map<number, string>, 
     if (!a) continue;
     const idx = pack.mask[i];
     let col = rgb.has(idx) ? rgb.get(idx) : neutral;
-    const ghosted = !col && ghost;
+    const ghosted = !col && ghost && !omittedSlots.has(idx);
     if (ghosted) col = neutral;
     if (!col) continue; // hidden part
     // color = shading.rgb * albedo (Swift ThumbnailAssets contract).
@@ -1058,7 +1070,7 @@ export const ProductCompositeThumb: React.FC<{
   const tintMax = Math.max(256, R);
   const compositeKey =
     `${productIdOrName}::${parts
-      .map((p) => `${p.partId || ""}:${p.partName}:${p.colorHex}:${p.visible !== false ? 1 : 0}`)
+      .map((p) => `${p.partId || ""}:${p.partName}:${p.colorHex}:${p.visible !== false ? 1 : 0}${p.omitted ? "o" : ""}`)
       .join("|")}::${inscriptionText || ""}::${liveTint ? "live" : "hero"}${ghostHidden ? "::ghost" : ""}::v8::p${paintRevision}` + (R === 240 ? "" : `::${R}px`);
 
   const [src, setSrc] = useState<string>(() => COMPOSITE_CACHE.get(compositeKey) || "");
@@ -1095,7 +1107,7 @@ export const ProductCompositeThumb: React.FC<{
         // size and position never change with which parts are shown. Ghosts go underneath,
         // then the shown parts in full color on top.
         const drawLayers = async (
-          steps: Array<{ file: string; color: string }>,
+          steps: Array<{ file: string; color: string; omitted?: boolean }>,
           canv: Array<HTMLCanvasElement | null>
         ) => {
           const first = canv.find((lc) => lc && lc.width > 0);
@@ -1103,7 +1115,7 @@ export const ProductCompositeThumb: React.FC<{
           if (ghostHidden) {
             const ghosts = await Promise.all(
               steps.map((l) =>
-                l.color ? null : getTintedPartCanvas(l.file, GHOST_HEX, true, undefined, tintMax, false).catch(() => null)
+                l.color || l.omitted ? null : getTintedPartCanvas(l.file, GHOST_HEX, true, undefined, tintMax, false).catch(() => null)
               )
             );
             ctx.save();
@@ -1143,10 +1155,20 @@ export const ProductCompositeThumb: React.FC<{
             for (const n of part.names) keys.add(partStem(n));
           }
           if (layerName) keys.add(partStem(layerName));
-          return parts.find(
-            (p) => keys.has(p.partName.trim().toLowerCase()) || keys.has(partStem(p.partName))
+          const byId = part?.id
+            ? parts.find((p) => p.partId && p.partId.toLowerCase() === part.id!.toLowerCase())
+            : undefined;
+          return (
+            byId ||
+            parts.find(
+              (p) => keys.has(p.partName.trim().toLowerCase()) || keys.has(partStem(p.partName))
+            )
           );
         };
+
+        // A layer whose part the order line leaves out: no color, and never an ANDON ghost.
+        const isOmitted = (part?: CatalogPartDef, layerName?: string): boolean =>
+          !!colorFor(part, layerName)?.omitted;
 
         // Live recolor must keep the product's assembly and framing. In order of trust:
         //  1. colorway pack (mask.png + shading.png): one depth-tested render of the whole
@@ -1155,8 +1177,9 @@ export const ProductCompositeThumb: React.FC<{
         //  3. the baked product picture, untinted.
         // Never stack each part's own icon: those are framed per part and jumble the product.
         const colorForSlot = (part?: CatalogPartDef, layerName?: string): string => {
-          if (part?.thumbnailOnly && part.defaultHex) return part.defaultHex;
           const hit = colorFor(part, layerName);
+          if (hit?.omitted) return "";
+          if (part?.thumbnailOnly && part.defaultHex) return part.defaultHex;
           if (hit && hit.visible === false) return "";
           return hit?.colorHex || part?.defaultHex || "#8E8E93";
         };
@@ -1173,13 +1196,15 @@ export const ProductCompositeThumb: React.FC<{
           const drawPack = () => {
             if (!pack) return false;
             const slotColor = new Map<number, string>();
+            const omittedSlots = new Set<number>();
             for (const e of pack.entries) {
               const part =
                 def?.parts.find((pt) => pt.id && pt.id.toLowerCase() === e.slot.toLowerCase()) ||
                 def?.parts.find((pt) => pt.names.some((n) => partStem(n) === partStem(e.name)));
               slotColor.set(e.index, colorForSlot(part, e.name));
+              if (isOmitted(part, e.name)) omittedSlots.add(e.index);
             }
-            ctx.drawImage(recolorColorway(pack, slotColor, ghostHidden), 0, 0, R, R);
+            ctx.drawImage(recolorColorway(pack, slotColor, ghostHidden, omittedSlots), 0, 0, R, R);
             return true;
           };
           const tryLayers = async (ref: Uint8ClampedArray | null, selfCheck = false) => {
@@ -1202,10 +1227,10 @@ export const ProductCompositeThumb: React.FC<{
                 if (same.length > 1) hit = same[Math.min(nth, same.length - 1)];
               }
               if (hit) {
-                if (step.part?.thumbnailOnly && step.part.defaultHex) return { file: step.file, color: step.part.defaultHex };
-                return { file: step.file, color: hit.visible === false ? "" : hit.colorHex || "#8E8E93" };
+                if (!hit.omitted && step.part?.thumbnailOnly && step.part.defaultHex) return { file: step.file, color: step.part.defaultHex };
+                return { file: step.file, color: hit.visible === false || hit.omitted ? "" : hit.colorHex || "#8E8E93", omitted: !!hit.omitted };
               }
-              return { file: step.file, color: colorForSlot(step.part, step.layerName) };
+              return { file: step.file, color: colorForSlot(step.part, step.layerName), omitted: isOmitted(step.part, step.layerName) };
             });
             const canv = await Promise.all(
               steps.map((l) => getTintedPartCanvas(l.file, l.color || "#8E8E93", true, undefined, tintMax).catch(() => null))
@@ -1249,7 +1274,7 @@ export const ProductCompositeThumb: React.FC<{
         } else {
           const plan = await productLayerPlan(productIdOrName);
           if (plan && plan.length) {
-            const steps = plan.map((step) => ({ file: step.file, color: colorForSlot(step.part, step.layerName) }));
+            const steps = plan.map((step) => ({ file: step.file, color: colorForSlot(step.part, step.layerName), omitted: isOmitted(step.part, step.layerName) }));
             const canv = await Promise.all(steps.map((l) => getTintedPartCanvas(l.file, l.color || "#8E8E93", true, undefined, tintMax).catch(() => null)));
             await drawLayers(steps, canv);
             drew = true;

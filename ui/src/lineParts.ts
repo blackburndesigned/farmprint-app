@@ -8,8 +8,49 @@
  * - Price: all parts = product price; some parts of a Sum product = the included parts'
  *   costs; some parts of a Fixed product = the typed line price, else the product price.
  */
-import type { CatalogPart, OrderLine, Product } from "./types";
+import { useSyncExternalStore } from "react";
+import type { CatalogPart, FilamentSwatch, OrderLine, PartUnit, Product } from "./types";
 import { priceModeOf, sumCostCents } from "./partCost";
+
+// The shop's products and filaments, kept current by `registerLineCatalog` (called from
+// `registerCatalogProducts` on every snapshot), so order cards that aren't handed the
+// catalog can still build a line's composite from its product.
+let catalogProducts: readonly Product[] = [];
+let catalogFilaments: readonly FilamentSwatch[] = [];
+const catalogListeners = new Set<() => void>();
+let catalogVersion = 0;
+
+export function registerLineCatalog(products: readonly Product[], filaments: readonly FilamentSwatch[] = []) {
+  catalogProducts = products || [];
+  catalogFilaments = filaments || [];
+  catalogVersion++;
+  catalogListeners.forEach((l) => l());
+}
+
+/** The catalog product with this id, from the last registered snapshot. */
+export function catalogProductById(productId: string | undefined): Product | undefined {
+  return productId ? catalogProducts.find((p) => p.id === productId) : undefined;
+}
+
+const subscribeCatalog = (l: () => void) => {
+  catalogListeners.add(l);
+  return () => {
+    catalogListeners.delete(l);
+  };
+};
+const catalogSnapshot = () => catalogVersion;
+const catalogView = {
+  get filaments(): readonly FilamentSwatch[] {
+    return catalogFilaments;
+  },
+  productById: catalogProductById,
+};
+
+/** Re-renders the caller when the registered catalog changes (stable object). */
+export function useLineCatalog(): typeof catalogView {
+  useSyncExternalStore(subscribeCatalog, catalogSnapshot);
+  return catalogView;
+}
 
 export const NEEDS_ONE_PART = "An order line needs at least one part.";
 
@@ -117,4 +158,64 @@ export function typedPriceToSend(product: Product, excluded: readonly string[] |
 /** "$12.50" */
 export function dollars(cents: number): string {
   return `$${(cents / 100).toFixed(2)}`;
+}
+
+/** One part's entry for the product composite thumbnail of an order line. */
+export interface LineCompositePart {
+  partId: string;
+  partName: string;
+  colorHex: string;
+  /** False = not shown in this card's stage (ANDON draws it as a faint ghost). */
+  visible: boolean;
+  /** True = left out of the order line: never drawn, not even as a ghost. */
+  omitted?: boolean;
+}
+
+/**
+ * The parts list for an order line's composite thumbnail, for every product part:
+ * - each part carries its product part id, so the composite matches it to its own layer;
+ * - its color is the line's unit color (the order's choice), else the part's default filament;
+ * - Prints parts the line leaves out are marked `omitted`, so they are not drawn;
+ * - with `stageVisible`, parts outside the card's stage (ANDON) are `visible: false`.
+ * Without the product (deleted from the catalog) it falls back to the line's units.
+ */
+export function lineCompositeParts(
+  product: Product | undefined,
+  line: Pick<OrderLine, "included_part_ids" | "units"> | undefined,
+  opts: {
+    filaments?: readonly FilamentSwatch[];
+    /** Units shown in this card's stage; others are stage-hidden. Undefined = all shown. */
+    stageVisible?: readonly Pick<PartUnit, "id">[];
+    /** Units to use when the line has none (e.g. the order's units). */
+    fallbackUnits?: readonly PartUnit[];
+  } = {}
+): LineCompositePart[] {
+  const lineUnits = line?.units?.length ? line.units : opts.fallbackUnits ?? line?.units ?? [];
+  const stage = opts.stageVisible;
+  const inStage = (units: readonly PartUnit[]) => !stage || units.some((u) => stage.some((s) => s.id === u.id));
+  const isFor = (u: PartUnit, pt: CatalogPart) => u.part_id === pt.id || (!u.part_id && u.part_name === pt.name);
+  if (!product) {
+    return lineUnits.map((u) => ({
+      partId: u.part_id || "",
+      partName: u.part_name,
+      colorHex: u.filament_hex,
+      visible: inStage([u]),
+    }));
+  }
+  const leftOut = new Set(excludedFromLine(product, line ?? {}));
+  return [...product.parts]
+    .sort((a, b) => a.sort_order - b.sort_order)
+    .map((pt) => {
+      const units = lineUnits.filter((u) => isFor(u, pt));
+      const unitHex = units.find((u) => u.filament_hex)?.filament_hex;
+      const defaultHex = opts.filaments?.find((f) => f.id === pt.default_filament_id)?.hex;
+      const omitted = leftOut.has(pt.id);
+      return {
+        partId: pt.id,
+        partName: pt.name,
+        colorHex: unitHex || defaultHex || "#1B1D21",
+        visible: omitted ? false : units.length ? inStage(units) : !stage,
+        ...(omitted ? { omitted: true } : {}),
+      };
+    });
 }

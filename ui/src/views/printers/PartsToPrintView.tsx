@@ -5,7 +5,7 @@ import { Order, OrderLine, OverstockItem, PartUnit, Product, ShopSnapshot } from
 import { ProductCompositeThumbnail3D } from "../../components/PartThumbnail3D";
 import { OrderLinePicture } from "../../orderLineThumbs";
 import { orderProductHeading } from "../../orderLabels";
-import { productForOrderLine } from "../../lineParts";
+import { lineCompositeParts } from "../../lineParts";
 import { StatusLegendHeader } from "../OrdersAndonViews";
 import { csvText, notifyBanner, notifyError, saveTextFile } from "../../uiFeedback";
 import { PartTile64, type PrintersQueueCommonProps, type SuggestedPrintGroup, isPrinterReadyFirst, prefersLightOnHex } from "./printersShared";
@@ -62,30 +62,21 @@ const OrderGroupThumb: React.FC<{
   productById: Map<string, Product>;
   allOrdUnits: PartUnit[];
 }> = ({ ord, snapshot, productById, allOrdUnits }) => {
+  const productOf = (line: OrderLine | undefined) =>
+    line ? productById.get(line.product_id) || snapshot.products.find((p) => p.id === line.product_id) : undefined;
   const thumbsFor = (line: OrderLine) => {
-    const prod = productById.get(line.product_id) || snapshot.products.find((p) => p.id === line.product_id);
-    // Parts left out of the line are not drawn.
-    return (
-      (prod ? productForOrderLine(prod, line) : prod)?.parts.map((pt) => ({
-        partName: pt.name,
-        colorHex:
-          line.units.find((u) => u.part_id === pt.id || u.part_name === pt.name)?.filament_hex ||
-          snapshot.filaments.find((f) => f.id === pt.default_filament_id)?.hex ||
-          "#1B1D21",
-        visible: true,
-      })) ||
-      (line.units.length > 0 ? line.units : allOrdUnits.filter((u) => u.line_id === line.id)).map((u) => ({
-        partName: u.part_name,
-        colorHex: u.filament_hex,
-        visible: true,
-      }))
-    );
+    // Every product part, in the line's colors; parts left out of the line are marked omitted.
+    return lineCompositeParts(productOf(line), line, {
+      filaments: snapshot.filaments,
+      fallbackUnits: allOrdUnits.filter((u) => u.line_id === line.id),
+    });
   };
   if (ord.lines.length <= 1) {
     const line = ord.lines[0];
     return (
       <ProductCompositeThumbnail3D
-        productName={line?.product_name || ord.customer_name}
+        productName={line?.product_id || line?.product_name || ord.customer_name}
+        liveTint
         parts={line ? thumbsFor(line) : allOrdUnits.map((u) => ({ partName: u.part_name, colorHex: u.filament_hex, visible: true }))}
         size={84}
         inscriptionText={line?.custom_text}
@@ -114,7 +105,8 @@ const OrderGroupThumb: React.FC<{
         const extra = Math.max(0, ord.lines.length - 4);
         const fallback = (
           <ProductCompositeThumbnail3D
-            productName={line.product_name}
+            productName={line.product_id || line.product_name}
+            liveTint
             parts={thumbsFor(line)}
             size={cell}
             inscriptionText={line.custom_text}

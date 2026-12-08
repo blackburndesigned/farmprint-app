@@ -2,7 +2,8 @@ import React from "react";
 import type { ProcessStep } from "../../settingsStore";
 import { modKey } from "../../platform";
 import { Order, OrderLine, PartUnit } from "../../types";
-import { isThumbnailOnlyUnit, ProductCompositeThumb } from "../../partThumbnails";
+import { ProductCompositeThumb } from "../../partThumbnails";
+import { lineCompositeParts, useLineCatalog } from "../../lineParts";
 import { OrderLinePicture } from "../../orderLineThumbs";
 import { progressColorHex } from "./orderStatus";
 import { Folder } from "lucide-react";
@@ -13,7 +14,9 @@ export const OrderLinesCompositeGrid: React.FC<{
   compositeSide: number;
   order: Order;
   stepInfo: ProcessStep;
-}> = ({ compositeSide, order, stepInfo }) => (
+}> = ({ compositeSide, order, stepInfo }) => {
+  const catalog = useLineCatalog();
+  return (
   <>
     <div
       style={{
@@ -52,9 +55,10 @@ export const OrderLinesCompositeGrid: React.FC<{
             />
           );
         }
-        const slotParts = slotLine.units
-          .filter((u) => !isThumbnailOnlyUnit(u))
-          .map((u) => ({ partName: u.part_name, colorHex: u.filament_hex }));
+        // Every product part, in the line's colors; parts left out of the line are marked omitted.
+        const slotParts = lineCompositeParts(catalog.productById(slotLine.product_id), slotLine, {
+          filaments: catalog.filaments,
+        });
         return (
           <div
             key={slotLine.id}
@@ -146,7 +150,8 @@ export const OrderLinesCompositeGrid: React.FC<{
       </span>
     </div>
   </>
-);
+  );
+};
 
 /** Frosted header band: order code, customer, age badge, selection and open buttons, progress. */
 export const ShopOrderCardHeader: React.FC<{

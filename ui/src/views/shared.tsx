@@ -2,11 +2,12 @@ import React from "react";
 import { DockTab } from "../components/DockAndHeader";
 import { FilamentSwatch, Order, OrderLine, PartUnit, Product } from "../types";
 import { CreatedCatalogProductPayload } from "../components/ProductImportModal3D";
-import { isThumbnailOnlyUnit, PartThumb, ProductCompositeThumb } from "../partThumbnails";
+import { PartThumb, ProductCompositeThumb } from "../partThumbnails";
 import { statusStepFor } from "./OrdersAndonViews";
 import { useShopSettings } from "../settingsStore";
 import { outlineReplacesRing } from "../thumbnailOutline";
 import { SuggestedPrintGroup } from "./PrintersQueueViews";
+import { lineCompositeParts, useLineCatalog } from "../lineParts";
 
 export type { DockTab, SuggestedPrintGroup };
 
@@ -37,12 +38,11 @@ export const LineCompositeThumb: React.FC<{
   /** Skip the Settings outline (printed paper). */
   noOutline?: boolean;
 }> = ({ line, product, size = 160, renderPx, noOutline }) => {
-  const parts = line.units
-    .filter((u) => !isThumbnailOnlyUnit(u))
-    .map((u) => ({
-      partName: u.part_name,
-      colorHex: u.filament_hex,
-    }));
+  const catalog = useLineCatalog();
+  // Every product part, in the line's colors; parts left out of the line are marked omitted.
+  const parts = lineCompositeParts(product || catalog.productById(line.product_id), line, {
+    filaments: catalog.filaments,
+  });
 
   return (
     <div
