@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { invoke, showContextMenu } from "./tauriInvoke";
 import { CONFIRM_Z_INDEX } from "./layers";
+import { isFinishedState } from "./orderClosed";
 
 /**
  * Shared confirm dialog and banner bus.
@@ -207,7 +208,7 @@ export async function confirmDeleteFilament(
 ): Promise<boolean> {
   const openUnits = snapshot.orders
     .flatMap((o) => o.lines.flatMap((l) => l.units))
-    .filter((u) => u.filament_id === filament.id && u.state !== "Shipped" && u.state !== "Closed").length;
+    .filter((u) => u.filament_id === filament.id && !isFinishedState(u.state)).length;
   const defaults = snapshot.products.flatMap((p) =>
     p.parts.filter((pt) => pt.default_filament_id === filament.id).map((pt) => `${p.name} · ${pt.name}`)
   );

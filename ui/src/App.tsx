@@ -1,5 +1,6 @@
 import { FilamentLibrarySheet } from "./components/FilamentLibrarySheet";
-import { loadShopSettings, setShopSettings, useShopSettings } from "./settingsStore";
+import { loadShopSettings, setShopSettings, stepLabel, useShopSettings } from "./settingsStore";
+import { countedUnits, isOrderFinished, pictureOnlyFor, unfinishedUnits } from "./orderClosed";
 import { SetupWizard, needsSetup } from "./components/SetupWizard";
 import { AppLockStatus, LockScreen, effectiveLockMethod, fetchLockStatus } from "./components/AppLock";
 import React, { Suspense, useCallback, useEffect, useMemo, useState } from "react";
@@ -547,6 +548,9 @@ export default function App() {
     [snapshot.products]
   );
 
+  // One "every part finished" rule for the pills, sidebar badges, History and Mark Closed.
+  const pictureOnly = useMemo(() => pictureOnlyFor(productById), [productById]);
+
   const sortedPrinters = useMemo(() => {
     // Count each printer's active parts once (was a full scan per comparison).
     const active = new Map<string, number>();
@@ -597,12 +601,7 @@ export default function App() {
         )
           return false;
       } else if (statusFilter === "Ready to Ship") {
-        const units = o.lines.flatMap((l) => l.units);
-        const isReady =
-          o.overall_state === "Ready" ||
-          o.overall_state === "Ready to Ship" ||
-          (units.length > 0 &&
-            units.every((u) => u.state === "Ready" || u.state === "Shipped" || u.state === "Closed"));
+        const isReady = o.overall_state === "Ready to Ship" || isOrderFinished(o, pictureOnly);
         if (!isReady) return false;
       } else if (statusFilter !== "All" && o.overall_state !== statusFilter) {
         return false;
@@ -621,7 +620,7 @@ export default function App() {
       }
       return true;
     });
-  }, [snapshot.orders, statusFilter, searchQuery]);
+  }, [snapshot.orders, statusFilter, searchQuery, pictureOnly]);
 
   // Per-order-line pictures: load them for open orders, draw website orders' pictures once,
   // and redraw a picture (same angle) when a line's filament changes. Local only.
@@ -635,23 +634,13 @@ export default function App() {
     return snapshot.orders.filter((o) => {
       if (o.overall_state === "Shipped" || o.overall_state === "Cancelled")
         return false;
-      const units = o.lines.flatMap((l) => l.units);
-      return (
-        units.length > 0 &&
-        units.every((u) => u.state === "Ready" || u.state === "Shipped" || u.state === "Closed")
-      );
+      return isOrderFinished(o, pictureOnly);
     });
-  }, [snapshot.orders]);
+  }, [snapshot.orders, pictureOnly]);
 
   const historyOrders = useMemo(() => {
-    return snapshot.orders.filter(
-      (o) =>
-        o.overall_state === "Shipped" ||
-        o.lines
-          .flatMap((l) => l.units)
-          .every((u) => u.state === "Ready" || u.state === "Shipped" || u.state === "Closed")
-    );
-  }, [snapshot.orders]);
+    return snapshot.orders.filter((o) => isOrderFinished(o, pictureOnly));
+  }, [snapshot.orders, pictureOnly]);
 
   const waitingParts = useMemo(
     () => allUnits.filter((u) => u.state === "Queued" || u.state === "Staged"),
@@ -696,10 +685,8 @@ export default function App() {
   };
 
   const triggerMarkOrderProcessed = (order: Order) => {
-    const units = order.lines.flatMap((l) => l.units);
-    const unfinished = units.filter(
-      (u) => u.state !== "Ready" && u.state !== "Shipped" && u.state !== "Closed"
-    );
+    const units = countedUnits(order, pictureOnly);
+    const unfinished = unfinishedUnits(order, pictureOnly);
     if (unfinished.length > 0) {
       setPendingBulkOrder({ order, unfinishedUnits: unfinished });
       return;
@@ -712,7 +699,7 @@ export default function App() {
       printer_id: null,
       failure_reason: null,
       failure_note: null,
-      action_label: `Marked ${order.order_code} Processed`,
+      action_label: `Marked ${order.order_code} ${stepLabel("Ready")}`,
     });
   };
 

@@ -3,13 +3,16 @@ import { actorDevice } from "../../deviceLabel";
 import { Order, PartUnit, TransitionRequest } from "../../types";
 import { Check } from "lucide-react";
 import { Icon } from "../../icons";
+import { stepLabel } from "../../settingsStore";
 
-/** "Mark Entire Order Processed" confirmation: moves every unfinished part of the order to Ready. */
+/** "Mark Entire Order <last step>" confirmation: moves every unfinished part of the order to the last step (stored as Ready, named by the shop). */
 export const BulkOrderConfirmModal: React.FC<{
   pendingBulkOrder: { order: Order; unfinishedUnits: PartUnit[] };
   onCloseBulkOrder: () => void;
   onRunTransition: (req: TransitionRequest) => void;
-}> = ({ pendingBulkOrder, onCloseBulkOrder, onRunTransition }) => (
+}> = ({ pendingBulkOrder, onCloseBulkOrder, onRunTransition }) => {
+  const last = stepLabel("Ready");
+  return (
   <div className="fp-modal-backdrop" onClick={onCloseBulkOrder}>
     <div
       className="fp-modal-window" role="dialog" aria-modal="true"
@@ -17,7 +20,7 @@ export const BulkOrderConfirmModal: React.FC<{
       onClick={(e) => e.stopPropagation()}
     >
       <div style={{ fontWeight: 700, fontSize: 16, marginBottom: 6 }}>
-        Mark Entire Order Processed — {pendingBulkOrder.order.order_code}
+        Mark Entire Order {last} — {pendingBulkOrder.order.order_code}
       </div>
       <div
         style={{
@@ -27,8 +30,8 @@ export const BulkOrderConfirmModal: React.FC<{
         }}
       >
         The following {pendingBulkOrder.unfinishedUnits.length} part(s) are
-        not yet marked Ready. Confirming will transition all of them to{" "}
-        <strong>Ready</strong> and record an auditable batch event in Flow:
+        not yet marked {last}. Confirming will transition all of them to{" "}
+        <strong>{last}</strong> and record an auditable batch event in Flow:
       </div>
       <div
         style={{
@@ -55,7 +58,7 @@ export const BulkOrderConfirmModal: React.FC<{
               {u.part_name} ({u.filament_name})
             </span>
             <span className="fp-badge fp-badge-amber">
-              {u.state} → Ready
+              {stepLabel(u.state)} → {last}
             </span>
           </div>
         ))}
@@ -74,17 +77,18 @@ export const BulkOrderConfirmModal: React.FC<{
               unit_ids: ids,
               to_state: "Ready",
               actor_device: actorDevice(),
-              source_surface: "Order Processed Confirmation Modal",
+              source_surface: "Mark Order Confirmation Modal",
               printer_id: null,
-              action_label: `Bulk Processed ${ord.order_code} (${ids.length} parts → Ready)`,
+              action_label: `Marked ${ord.order_code} ${last}`,
               failure_reason: null,
               failure_note: null,
             });
           }}
         >
-          <Icon icon={Check} /> Confirm &amp; Move {pendingBulkOrder.unfinishedUnits.length} Parts to Ready
+          <Icon icon={Check} /> Confirm &amp; Move {pendingBulkOrder.unfinishedUnits.length} Parts to {last}
         </button>
       </div>
     </div>
   </div>
 );
+};

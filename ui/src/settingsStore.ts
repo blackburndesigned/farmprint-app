@@ -96,7 +96,7 @@ export const BUILTIN_PROCESS_STEPS: readonly ProcessStep[] = [
   { id: "Printing", name: "Printing", bg: "#2563eb", fg: "#ffffff" },
   { id: "Printed", name: "Printed", bg: "#0d9488", fg: "#ffffff" },
   { id: "Post-Processing", name: "Post-Process", bg: "#7c3aed", fg: "#ffffff" },
-  { id: "Ready", name: "Closed / Ready", bg: "#16a34a", fg: "#ffffff" },
+  { id: "Ready", name: "Closed", bg: "#16a34a", fg: "#ffffff" },
 ];
 
 export function readableOn(hex: string): string {
@@ -106,6 +106,8 @@ export function readableOn(hex: string): string {
   const lum = (0.299 * ((n >> 16) & 255) + 0.587 * ((n >> 8) & 255) + 0.114 * (n & 255)) / 255;
   return lum > 0.62 ? "#111111" : "#ffffff";
 }
+
+const LEGACY_LAST_STEP_NAME = "Closed / Ready";
 
 let stepsCacheKey: unknown = null;
 let allStepsCache: ProcessStep[] = [...BUILTIN_PROCESS_STEPS];
@@ -120,7 +122,10 @@ function refreshSteps() {
         const builtin = BUILTIN_PROCESS_STEPS.find((b) => b.id === s.id);
         const bg = /^#[0-9a-f]{6}$/i.test(s.color_hex) ? s.color_hex : builtin?.bg || "#64748b";
         const hidden = !!s.hidden && s.id in FIXED_STEP_REASONS;
-        return { id: s.id, name: s.name.trim() || builtin?.name || s.id, bg, fg: readableOn(bg), hidden };
+        // The old default name was "Closed / Ready": a shop that kept it never chose it, so it follows the new default.
+        const saved = s.name.trim();
+        const name = (s.id === "Ready" && saved === LEGACY_LAST_STEP_NAME ? "" : saved) || builtin?.name || s.id;
+        return { id: s.id, name, bg, fg: readableOn(bg), hidden };
       })
     : [...BUILTIN_PROCESS_STEPS];
   stepsCache = allStepsCache.filter((s) => !s.hidden);

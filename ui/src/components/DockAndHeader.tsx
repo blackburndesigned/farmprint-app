@@ -42,7 +42,7 @@ export const STATUS_LEGEND_STEPS = [
   { label: "Printing", color: "#2563eb" },
   { label: "Printed", color: "#0d9488" },
   { label: "Post-Process", color: "#7c3aed" },
-  { label: "Closed / Ready", color: "#16a34a" },
+  { label: "Closed", color: "#16a34a" },
 ] as const;
 
 const chromeBridge: {
