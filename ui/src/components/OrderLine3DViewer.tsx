@@ -9,6 +9,7 @@ import React, { useRef, useState } from "react";
 import type { FilamentSwatch, Order, OrderLine, Product } from "../types";
 import { OrderViewport3D, OrderViewport3DHandle } from "./OrderViewport3D";
 import { lineUnitColors, lineViewCamera, thumbColorsStale, useOrderLineThumb } from "../orderLineThumbs";
+import { productForOrderLine } from "../lineParts";
 
 export const OrderLine3DViewer: React.FC<{
   order: Order;
@@ -32,7 +33,7 @@ export const OrderLine3DViewer: React.FC<{
       <OrderViewport3D
         key={`${order.id}:${line.id}`}
         ref={vpRef}
-        product={product}
+        product={productForOrderLine(product, line)}
         filaments={filaments}
         partColors={partColors}
         initialCamera={startCamera}

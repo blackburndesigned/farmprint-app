@@ -299,7 +299,7 @@ export const OrderLinePicture: React.FC<{
 
   useEffect(() => {
     if (saved === undefined || !product || !filaments) return;
-    if (saved === null ? isWebsiteOrder(order) : stale) autoRender(order, line, product, filaments, saved);
+    if (saved === null ? isWebsiteOrder(order) : stale) autoRender(order, line, productForOrderLine(product, line), filaments, saved);
   }, [saved, stale, order, line, product, filaments]);
 
   if (!showSaved) return <>{fallback}</>;
@@ -338,7 +338,7 @@ export const OrderLineRePoseModal: React.FC<{
   return (
     <Suspense fallback={null}>
       <OrderRePoseModal
-        product={product}
+        product={productForOrderLine(product, line)}
         filaments={filaments}
         partColors={lineUnitColors(line)}
         savedCamera={saved?.camera ?? lineViewCamera(line)}
