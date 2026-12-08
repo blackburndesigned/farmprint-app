@@ -449,7 +449,7 @@ export const OrderModals: React.FC<{
             )}
 
             {/* 1. summaryCard matching Swift OrderDetailView.swift lines 253-347 */}
-            <OrderSummaryCard selectedOrder={selectedOrder} editNotes={editNotes} setEditNotes={setEditNotes} onSnapshotUpdated={onSnapshotUpdated} />
+            <OrderSummaryCard selectedOrder={selectedOrder} editNotes={editNotes} setEditNotes={setEditNotes} onSnapshotUpdated={onSnapshotUpdated} productById={productById} />
 
             {/* 3. Parts Section matching OrderDetailView.swift multiProductParts (208x208 composite + 108px detailPartTile grid) */}
             <div style={{ fontSize: 16, fontWeight: 700, color: "#f8fafc", marginBottom: 10 }}>

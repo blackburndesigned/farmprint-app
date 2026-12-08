@@ -9,8 +9,10 @@ import {
   isShippedState,
   pictureOnlyFor,
   unfinishedUnits,
+  orderDetailStatusLabel,
 } from "../../src/orderClosed";
 import type { CatalogPart, Order, PartUnit, Product } from "../../src/types";
+import { setShopSettings, stepLabel } from "../../src/settingsStore";
 import { check, done } from "./check";
 
 const part = (id: string, name: string, is_tracked: boolean, is_color_only: boolean) =>
@@ -73,3 +75,25 @@ check(!pictureOnly(unit("z", "nope", "Nope", "Queued")), "unknown part is counte
 check(!pictureOnlyFor(new Map())(unit("z", "p-pic", "Pic", "Queued")), "unknown product is counted");
 
 done();
+
+// Order detail header: follows the live state, with the shared finished rule.
+const label = (o: Order) => orderDetailStatusLabel(o, stepLabel("Ready"), pictureOnly, stepLabel);
+setShopSettings({});
+const parts = (a: string, b: string, extra: PartUnit[] = []) =>
+  order("Queued", [unit("a", "p-body", "Body", a), unit("b", "p-lid", "Lid", b), ...extra]);
+
+check(label(allReady) === "Closed", "every part in the last step: the last step's name (Closed)");
+check(orderDetailStatusLabel(allReady, "Wrapped Up", pictureOnly, stepLabel) === "Wrapped Up", "renamed last step: its own name");
+check(label(order("Shipped", [unit("a", "p-body", "Body", "Shipped"), unit("b", "p-lid", "Lid", "Shipped")])) === "Shipped", "shipped order: Shipped");
+check(label(parts("Ready", "Printed")) === "Printed", "a part moved back from the last step to Printed: Printed");
+check(label(parts("Ready", "Queued")) === "Waiting", "a part moved back to Queued: Waiting");
+check(label(parts("Ready", "Staged")) === "Staged", "a part moved back to Staged: Staged");
+check(label(parts("Printed", "Printing")) === "Printing", "a part printing: Printing");
+check(label(parts("Printed", "Post-Processing")) === stepLabel("Post-Processing"), `printed and post-processing: ${stepLabel("Post-Processing")}`);
+check(label(parts("Queued", "Queued")) === "Waiting", "new order: Waiting");
+
+// Picture-only parts never hold the label back or pull it down.
+const glow = unit("g", "p-glow", "Glow", "Queued");
+check(label(order("Ready", [unit("a", "p-body", "Body", "Ready"), unit("b", "p-lid", "Lid", "Ready"), glow])) === "Closed", "picture-only part still queued: finished");
+const pic = unit("p", "p-pic", "Pic", "Printing");
+check(label(order("Queued", [unit("a", "p-body", "Body", "Printed"), pic])) === "Printed", "picture-only part printing: ignored");

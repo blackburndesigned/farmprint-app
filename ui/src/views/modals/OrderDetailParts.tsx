@@ -1,6 +1,7 @@
 import React, { Suspense } from "react";
 import { lineLabel } from "../../orderLabels";
-import { getProcessSteps } from "../../settingsStore";
+import { getProcessSteps, stepLabel, useShopSettings } from "../../settingsStore";
+import { orderDetailStatusLabel, pictureOnlyFor } from "../../orderClosed";
 import { invoke } from "../../tauriInvoke";
 import { isThumbnailOnlyUnit } from "../../partThumbnails";
 import { isCompletedUnitState } from "../OrdersAndonViews";
@@ -25,7 +26,16 @@ export const OrderSummaryCard: React.FC<{
   editNotes: string;
   setEditNotes: (notes: string) => void;
   onSnapshotUpdated?: (s: ShopSnapshot) => void;
-}> = ({ selectedOrder, editNotes, setEditNotes, onSnapshotUpdated }) => {
+  /** Products in the snapshot, to skip picture-only parts in the status label. */
+  productById?: Map<string, Product>;
+}> = ({ selectedOrder, editNotes, setEditNotes, onSnapshotUpdated, productById }) => {
+  useShopSettings(); // re-render when the shop renames a step
+  const statusLabel = orderDetailStatusLabel(
+    selectedOrder,
+    stepLabel("Ready"),
+    productById ? pictureOnlyFor(productById) : undefined,
+    stepLabel
+  );
   const allTracked = selectedOrder.lines
     .flatMap((l) => l.units)
     .filter((u) => !isThumbnailOnlyUnit(u));
@@ -109,7 +119,7 @@ export const OrderSummaryCard: React.FC<{
                 color: "#38bdf8",
               }}
             >
-              {pct >= 100 ? "Ready to Ship" : leftToPrint < allTracked.length ? "Printing" : "Waiting"}
+              {statusLabel}
             </span>
             <div className="fp-mono" style={{ fontSize: 26, fontWeight: 800, color: "#f8fafc" }}>
               {pct}%
@@ -187,7 +197,7 @@ export const OrderSummaryCard: React.FC<{
         >
           {[
             { label: "Code", value: selectedOrder.order_code },
-            { label: "Status", value: pct >= 100 ? "Ready to Ship" : leftToPrint < allTracked.length ? "Printing" : "Waiting" },
+            { label: "Status", value: statusLabel },
             { label: "Units", value: `${doneTracked.length}/${allTracked.length}` },
             { label: "Products", value: `${selectedOrder.lines.length} (${totalQty} qty)` },
             { label: "Placed", value: new Date(selectedOrder.created_at).toLocaleDateString(undefined, { month: "short", day: "numeric" }) },

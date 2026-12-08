@@ -72,3 +72,29 @@ export function finishedBadge(
   if (!isOrderFinished(order, pictureOnly)) return null;
   return isOrderShipped(order, pictureOnly) ? "Shipped" : closedName;
 }
+
+/**
+ * The status word in the order detail header and its Order card's Status fact. It follows the
+ * order's live state, using the same rules as the ledger's `overall_state` but only on the
+ * parts that count (picture-only parts skipped, like the lists):
+ * - every counted part finished: `finishedBadge`, so "Shipped" or the shop's name for the last step;
+ * - otherwise the step of the least advanced counted part, in the ledger's order:
+ *   Printing, Staged, Queued, Post-Processing, Printed. Queued keeps the detail's word "Waiting".
+ */
+export function orderDetailStatusLabel(
+  order: Order,
+  closedName: string,
+  pictureOnly: PictureOnlyCheck = () => false,
+  stepName: (state: string) => string = (s) => s
+): string {
+  const finished = finishedBadge(order, closedName, pictureOnly);
+  if (finished) return finished;
+  const states = countedUnits(order, pictureOnly).map((u) => (u.state || "").trim());
+  const any = (...names: string[]) => states.some((s) => names.includes(s));
+  if (any("Printing")) return stepName("Printing");
+  if (any("Staged")) return stepName("Staged");
+  if (!states.length || any("Queued", "Waiting", "")) return "Waiting";
+  if (any("Post-Processing", "PostProcess", "Post-Process", "PostProcessing", "Assembled")) return stepName("Post-Processing");
+  if (any("Printed")) return stepName("Printed");
+  return "Waiting";
+}
