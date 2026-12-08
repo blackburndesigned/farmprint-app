@@ -7,6 +7,7 @@ import { showContextMenu } from "../../tauriInvoke";
 import { Order, OrderLine, PartUnit, TransitionRequest } from "../../types";
 import { isThumbnailOnlyUnit, PartThumb, ProductCompositeThumb } from "../../partThumbnails";
 import { OrderLinePicture } from "../../orderLineThumbs";
+import { lineCompositeParts, useLineCatalog } from "../../lineParts";
 import { pickFailureReason } from "../../uiFeedback";
 import { isCompletedUnitState, progressColorHex, statusStepFor, unitMatchesStep } from "./orderStatus";
 import { partProductLabel } from "../../orderLabels";
@@ -77,17 +78,26 @@ export const ShopOrderCard: React.FC<{
     [visibleUnits, allUnits]
   );
 
-  const compositeParts = useMemo(
-    () =>
-      allUnits.map((u) => ({
-        partName: u.part_name,
-        colorHex: u.filament_hex,
-        visible:
-          !ghostNonVisible ||
-          shownUnits.some((su) => su.id === u.id),
-      })),
-    [allUnits, shownUnits, ghostNonVisible]
-  );
+  const catalog = useLineCatalog();
+  const compositeParts = useMemo(() => {
+    // Every product part, in the line's colors; parts left out of the line are marked omitted
+    // (never drawn, not even as an ANDON ghost). Stage-hidden parts on ANDON stay ghosts.
+    const prod = catalog.productById(primaryLine?.product_id);
+    if (prod && primaryLine) {
+      return lineCompositeParts(prod, primaryLine, {
+        filaments: catalog.filaments,
+        stageVisible: ghostNonVisible ? shownUnits : undefined,
+      });
+    }
+    return allUnits.map((u) => ({
+      partId: u.part_id,
+      partName: u.part_name,
+      colorHex: u.filament_hex,
+      visible:
+        !ghostNonVisible ||
+        shownUnits.some((su) => su.id === u.id),
+    }));
+  }, [allUnits, shownUnits, ghostNonVisible, primaryLine, catalog]);
 
   const readyCount = allUnits.filter((u) => isCompletedUnitState(u.state)).length;
   const pct =

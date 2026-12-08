@@ -442,9 +442,11 @@ export interface ProductCompositeThumbnail3DProps {
   /** See ProductCompositeThumb.liveTint. */
   liveTint?: boolean;
   parts: Array<{
+    partId?: string;
     partName: string;
     colorHex: string;
     visible?: boolean;
+    omitted?: boolean;
     customThumbnailDataUrl?: string | null;
   }>;
 }
@@ -456,16 +458,20 @@ export const ProductCompositeThumbnail3D: React.FC<ProductCompositeThumbnail3DPr
   liveTint,
   parts,
 }) => {
-  const visibleParts = parts.filter((p) => p.visible !== false);
+  // Keep hidden and left-out parts in the list: dropped, their catalog layers would be drawn
+  // in the catalog's default color instead of being left out.
   return (
     <ProductCompositeThumb
       productIdOrName={productName}
       size={size}
       inscriptionText={inscriptionText}
       liveTint={liveTint}
-      parts={visibleParts.map((p) => ({
+      parts={parts.map((p) => ({
+        partId: p.partId,
         partName: p.partName,
         colorHex: p.colorHex,
+        visible: p.visible,
+        omitted: p.omitted,
       }))}
     />
   );

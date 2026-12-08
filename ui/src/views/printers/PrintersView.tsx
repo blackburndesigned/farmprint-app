@@ -10,7 +10,7 @@ import { FAILURE_REASONS, confirmRemovePrinter, notifyError } from "../../uiFeed
 import { LANE_COLORS, PartTile64, type PrintersQueueCommonProps, prefersLightOnHex } from "./printersShared";
 import { lineForUnit, unitsProductHeading } from "../../orderLabels";
 import { groupLaneUnits, laneCountLabel } from "./laneGroups";
-import { productForOrderLine } from "../../lineParts";
+import { lineCompositeParts } from "../../lineParts";
 import { isThumbnailOnlyPart } from "../../partThumbnails";
 import { Check, Circle, CircleDot, Palette, X } from "lucide-react";
 import { Icon } from "../../icons";
@@ -202,14 +202,16 @@ export const PrintersView: React.FC<PrintersQueueCommonProps> = ({
   };
 
   const renderSliceComposite40 = (order?: Order, line?: OrderLine, unit?: PartUnit) => {
-    const prod = line ? productById.get(line.product_id) : unit ? productById.get(unit.product_id) : undefined;
-    // Parts left out of the line are not drawn.
-    const parts = (prod && line ? productForOrderLine(prod, line) : prod)?.parts.map((pt) => ({
-      partName: pt.name,
-      colorHex: line?.units.find((u) => u.part_id === pt.id || u.part_name === pt.name)?.filament_hex || unit?.filament_hex || "#1B1D21",
-      visible: true,
-    })) || (unit ? [{ partName: unit.part_name, colorHex: unit.filament_hex, visible: true }] : []);
-    return <ProductCompositeThumbnail3D productName={line?.product_name || unit?.product_name || order?.customer_name || "Order"} parts={parts} size={40} inscriptionText={line?.custom_text} />;
+    const unitLine = !line && unit ? order?.lines.find((l) => l.id === unit.line_id) : undefined;
+    const srcLine = line ?? unitLine;
+    const prod = srcLine ? productById.get(srcLine.product_id) : unit ? productById.get(unit.product_id) : undefined;
+    // Every product part, in the line's colors; parts left out of the line are marked omitted.
+    const parts = srcLine
+      ? lineCompositeParts(prod, srcLine, { filaments: snapshot.filaments })
+      : unit
+      ? [{ partId: unit.part_id, partName: unit.part_name, colorHex: unit.filament_hex, visible: true }]
+      : [];
+    return <ProductCompositeThumbnail3D productName={srcLine?.product_id || unit?.product_id || srcLine?.product_name || unit?.product_name || "Order"} liveTint parts={parts} size={40} inscriptionText={line?.custom_text} />;
   };
 
   const editingPrinter = localPrinters.find((p) => p.id === editingPrinterSlotsId) || null;

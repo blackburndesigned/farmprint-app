@@ -10,7 +10,7 @@ import { LazyMount } from "../components/LazyMount";
 import { isThumbnailOnlyPart } from "../partThumbnails";
 import { failureLabel, failureText } from "./flowJob";
 import { FlowJobDetail } from "./FlowJobDetail";
-import { productForOrderLine } from "../lineParts";
+import { lineCompositeParts, useLineCatalog } from "../lineParts";
 import { Printer, Undo2, X } from "lucide-react";
 import { Icon } from "../icons";
 
@@ -325,6 +325,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ orders, products, onSe
   const [search, setSearch] = useState("");
   const [shown, setShown] = useState(HISTORY_PAGE);
   const productById = useMemo(() => new Map<string, Product>(products.map((p) => [p.id, p])), [products]);
+  const catalog = useLineCatalog();
   // The same "every part finished" rule as the History sidebar badge (picture-only parts skipped).
   const pictureOnly = useMemo(() => pictureOnlyFor(productById), [productById]);
   useShopSettings(); // the last step's name can be renamed in Settings
@@ -359,13 +360,11 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ orders, products, onSe
 
   const renderComposite = (ord: Order, line?: OrderLine) => {
     const prod = line ? productById.get(line.product_id) : undefined;
-    // Parts left out of the line are not drawn.
-    const parts = (prod && line ? productForOrderLine(prod, line) : prod)?.parts.map((pt) => ({
-      partName: pt.name,
-      colorHex: line?.units.find((u) => u.part_id === pt.id || u.part_name === pt.name)?.filament_hex || "#1B1D21",
-      visible: true,
-    })) || (line?.units.map((u) => ({ partName: u.part_name, colorHex: u.filament_hex, visible: true })) ?? []);
-    return <ProductCompositeThumbnail3D productName={line?.product_name || ord.customer_name} parts={parts} size={58} inscriptionText={line?.custom_text} />;
+    // Every product part, in the line's colors; parts left out of the line are marked omitted.
+    const parts = line
+      ? lineCompositeParts(prod, line, { filaments: catalog.filaments })
+      : [];
+    return <ProductCompositeThumbnail3D productName={line?.product_id || line?.product_name || ord.customer_name} liveTint parts={parts} size={58} inscriptionText={line?.custom_text} />;
   };
 
   return (
