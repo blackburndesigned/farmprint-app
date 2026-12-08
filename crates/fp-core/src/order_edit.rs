@@ -50,6 +50,11 @@ pub struct OrderEditLine {
     /// an empty list is refused.
     #[serde(default)]
     pub included_part_ids: Option<Vec<String>>,
+    /// Typed price of one copy, for a partial line of a Fixed-price product. Ignored for
+    /// full lines, Sum-priced products (their price comes from part costs) and website
+    /// orders (they keep the price the shop charged).
+    #[serde(default)]
+    pub unit_price_cents: Option<i64>,
 }
 
 /// The whole order as the Edit Order window wants it.
@@ -100,6 +105,8 @@ pub struct CurrentLine {
     pub item_label: String,
     pub quantity: i64,
     pub custom_text: Option<String>,
+    /// Price of one copy now (`order_lines.unit_price_cents`).
+    pub unit_price_cents: i64,
     /// Saved included parts (`None` = all Prints parts).
     pub included: Option<Vec<String>>,
     pub units: Vec<CurrentUnit>,
@@ -188,6 +195,10 @@ fn clean_text(t: &Option<String>) -> Option<String> {
     t.as_ref()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+fn dollars(cents: i64) -> String {
+    format!("${}.{:02}", cents / 100, (cents % 100).abs())
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -482,7 +493,7 @@ impl ShopLedger {
             return Err(CoreError::NotFound(format!("order {order_id}")));
         }
         let mut stmt = self.conn.prepare(
-            "SELECT id, product_id, item_label, quantity, custom_text, included_part_ids_json FROM order_lines WHERE order_id = ?1 ORDER BY id",
+            "SELECT id, product_id, item_label, quantity, custom_text, included_part_ids_json, unit_price_cents FROM order_lines WHERE order_id = ?1 ORDER BY id",
         )?;
         let mut lines: Vec<CurrentLine> = stmt
             .query_map(params![order_id], |r| {
@@ -495,6 +506,7 @@ impl ShopLedger {
                     included: line_parts::parse_included_json(
                         r.get::<_, Option<String>>(5)?.as_deref(),
                     ),
+                    unit_price_cents: r.get(6)?,
                     units: Vec::new(),
                 })
             })?
@@ -583,6 +595,7 @@ impl ShopLedger {
         }
         for l in &input.lines {
             check_not_empty(l.included_part_ids.as_deref())?;
+            line_parts::check_price(l.unit_price_cents)?;
         }
         let (current, parts) = self.order_edit_state(&input.order_id)?;
         let names = self.part_names()?;
@@ -622,11 +635,13 @@ impl ShopLedger {
         {
             ShopLedger::reopen_if_finished_tx(&tx, &input.order_id, &now)?;
         }
-        let (order_code, old_name): (String, String) = tx.query_row(
-            "SELECT order_code, customer_name FROM orders WHERE id = ?1",
+        let (order_code, old_name, source): (String, String, String) = tx.query_row(
+            "SELECT order_code, customer_name, source FROM orders WHERE id = ?1",
             params![input.order_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
+        // Website orders keep the price the shop charged.
+        let website = source != "manual";
         let name = input.customer_name.trim().to_string();
         tx.execute(
             "UPDATE orders SET customer_name = ?1, customer_email = ?2, notes = ?3, is_rush = ?4, is_on_hold = ?5,
@@ -753,6 +768,30 @@ impl ShopLedger {
                     params![included_json(e.new_included.as_deref()), e.line_id],
                 )?;
             }
+            // Price: new included parts reprice the line by the product's price mode; a
+            // typed price applies to a partial Fixed-price line. Full lines keep theirs.
+            let typed = input.lines[e.input_index].unit_price_cents;
+            let reprice = !website
+                && (e.included_changed
+                    || (e.new_included.is_some()
+                        && typed.is_some()
+                        && !line_parts::is_sum_priced(&tx, &cur.product_id)?));
+            let mut price_change: Option<(i64, i64)> = None;
+            if reprice {
+                let new_price = line_parts::line_price_cents(
+                    &tx,
+                    &cur.product_id,
+                    e.new_included.as_deref(),
+                    typed,
+                )?;
+                if new_price != cur.unit_price_cents {
+                    tx.execute(
+                        "UPDATE order_lines SET unit_price_cents = ?1 WHERE id = ?2",
+                        params![new_price, e.line_id],
+                    )?;
+                    price_change = Some((cur.unit_price_cents, new_price));
+                }
+            }
             let mut what: Vec<String> = Vec::new();
             if e.old_quantity != e.new_quantity {
                 what.push(format!("quantity {} → {}", e.old_quantity, e.new_quantity));
@@ -777,6 +816,9 @@ impl ShopLedger {
             }
             if e.text_changed {
                 what.push("inscription changed".to_string());
+            }
+            if let Some((a, b)) = price_change {
+                what.push(format!("price {} → {}", dollars(a), dollars(b)));
             }
             if !what.is_empty() {
                 let mut note: Vec<String> = Vec::new();
@@ -820,7 +862,7 @@ impl ShopLedger {
         for i in &plan.added_lines {
             let want = &input.lines[*i];
             let qty = want.quantity.max(1);
-            let (prod_name, price): (String, i64) = tx.query_row(
+            let (prod_name, _product_price): (String, i64) = tx.query_row(
                 "SELECT name, price_cents FROM products WHERE id = ?1",
                 params![want.product_id],
                 |r| Ok((r.get(0)?, r.get(1)?)),
@@ -832,6 +874,12 @@ impl ShopLedger {
                 .unwrap_or(&[]);
             let prints_ids: Vec<&str> = prints.iter().map(|p| p.0.as_str()).collect();
             let included = normalize_included(&prints_ids, want.included_part_ids.as_deref());
+            let price = line_parts::line_price_cents(
+                &tx,
+                &want.product_id,
+                included.as_deref(),
+                want.unit_price_cents,
+            )?;
             tx.execute(
                 "INSERT INTO order_lines (id, order_id, product_id, item_label, quantity, unit_price_cents, custom_text, included_part_ids_json)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -1019,6 +1067,7 @@ mod tests {
             custom_text: None,
             part_filaments: HashMap::new(),
             included_part_ids: None,
+            unit_price_cents: None,
         };
         f(&mut line);
         OrderEditInput {
@@ -1265,6 +1314,7 @@ mod tests {
                 "fil-demo-white".to_string(),
             )]),
             included_part_ids: None,
+            unit_price_cents: None,
         }];
         let plan = l.plan_order_edit(&inp).unwrap();
         assert_eq!(plan.removed_lines.len(), 1);
@@ -1372,6 +1422,7 @@ mod tests {
             custom_text: None,
             part_filaments: HashMap::new(),
             included_part_ids: None,
+            unit_price_cents: None,
         });
         assert!(l.apply_order_edit(&inp).is_err());
     }
@@ -1544,6 +1595,7 @@ mod tests {
             custom_text: None,
             part_filaments: HashMap::new(),
             included_part_ids: ids(&["part-demo-lid"]),
+            unit_price_cents: None,
         });
         l.apply_order_edit(&inp).unwrap();
         let snap = l.snapshot().unwrap();
@@ -1564,6 +1616,7 @@ mod tests {
         let mut l = ledger();
         let opts = |v: &[&str]| LineOptions {
             included_part_ids: ids(v),
+            unit_price_cents: None,
         };
         // First product, quantity 3: one line per copy, each partial.
         let snap = l
@@ -1624,6 +1677,7 @@ mod tests {
                 None,
                 LineOptions {
                     included_part_ids: Some(vec![]),
+                    unit_price_cents: None,
                 }
             )
             .is_err());

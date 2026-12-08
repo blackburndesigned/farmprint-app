@@ -22,6 +22,10 @@ pub struct LineOptions {
     /// Catalog part ids to include. `None` = all Prints parts; an empty list is refused.
     #[serde(default)]
     pub included_part_ids: Option<Vec<String>>,
+    /// Typed line price in cents. Used only for a partial line of a Fixed-price product;
+    /// ignored otherwise (see [`line_price_cents`]).
+    #[serde(default)]
+    pub unit_price_cents: Option<i64>,
 }
 
 /// One Prints part of a product, as unit creation and pricing need it.
@@ -107,6 +111,56 @@ where
     }
 }
 
+/// Refuses a negative typed line price.
+pub fn check_price(typed: Option<i64>) -> CoreResult<()> {
+    match typed {
+        Some(c) if c < 0 => Err(CoreError::Validation(
+            "A line price can't be negative.".into(),
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// The price of one copy of a line (decision 2026-12-07):
+/// - all parts: the product price;
+/// - some parts of a Sum-mode product: the sum of the included Prints parts' costs;
+/// - some parts of a Fixed-price product: the typed price, else the product price.
+///
+/// `included` must already be normalized ([`normalize_included`]).
+pub fn line_price_cents(
+    conn: &Connection,
+    product_id: &str,
+    included: Option<&[String]>,
+    typed: Option<i64>,
+) -> CoreResult<i64> {
+    let (price, mode): (i64, Option<String>) = conn.query_row(
+        "SELECT price_cents, price_mode FROM products WHERE id = ?1",
+        params![product_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let Some(ids) = included else {
+        return Ok(price);
+    };
+    if mode.as_deref() == Some(crate::part_cost::PRICE_MODE_SUM) {
+        let parts = prints_parts(conn, product_id)?;
+        let picked = line_unit_parts(&parts, |p| p.id.as_str(), Some(ids));
+        return Ok(crate::part_cost::sum_price_cents(
+            picked.iter().map(|p| p.unit_cost),
+        ));
+    }
+    Ok(typed.filter(|c| *c >= 0).unwrap_or(price))
+}
+
+/// Whether the product is priced by the sum of its part costs.
+pub fn is_sum_priced(conn: &Connection, product_id: &str) -> CoreResult<bool> {
+    let mode: Option<String> = conn.query_row(
+        "SELECT price_mode FROM products WHERE id = ?1",
+        params![product_id],
+        |r| r.get(0),
+    )?;
+    Ok(mode.as_deref() == Some(crate::part_cost::PRICE_MODE_SUM))
+}
+
 /// Reads the stored column. Malformed JSON or an empty array reads as `None` (all parts).
 pub fn parse_included_json(raw: Option<&str>) -> Option<Vec<String>> {
     let v: Vec<String> = serde_json::from_str(raw?).ok()?;
@@ -181,6 +235,7 @@ mod tests {
         assert_eq!(parse_included_json(Some("[]")), None);
     }
     use crate::{seed, ShopLedger, WebsiteImportOutcome, WebsiteLineImport, WebsiteOrderImport};
+    use rusqlite::params;
     use rusqlite::Connection;
 
     /// A product with at least `n` Prints parts from the demo catalog: (product id, part ids).
@@ -333,5 +388,230 @@ mod tests {
             let json = serde_json::to_string(&a.lines).unwrap();
             assert!(!json.contains("included_part_ids"), "left out when NULL");
         }
+    }
+    fn edit_line(
+        line_id: &str,
+        included: Option<Vec<String>>,
+        price: Option<i64>,
+    ) -> crate::order_edit::OrderEditLine {
+        crate::order_edit::OrderEditLine {
+            line_id: Some(line_id.into()),
+            product_id: "prod-demo-widget".into(),
+            quantity: 1,
+            custom_text: None,
+            part_filaments: Default::default(),
+            included_part_ids: included,
+            unit_price_cents: price,
+        }
+    }
+
+    fn edit(l: &mut ShopLedger, order_id: &str, line: crate::order_edit::OrderEditLine) {
+        let o = l
+            .snapshot()
+            .unwrap()
+            .orders
+            .into_iter()
+            .find(|o| o.id == order_id)
+            .unwrap();
+        let mut lines: Vec<crate::order_edit::OrderEditLine> = o
+            .lines
+            .iter()
+            .map(|ln| edit_line(&ln.id, ln.included_part_ids.clone(), None))
+            .collect();
+        let at = lines
+            .iter()
+            .position(|x| x.line_id == line.line_id)
+            .unwrap();
+        lines[at] = line;
+        l.apply_order_edit(&crate::order_edit::OrderEditInput {
+            order_id: order_id.into(),
+            customer_name: o.customer_name.clone(),
+            customer_email: o.customer_email.clone(),
+            notes: String::new(),
+            is_rush: false,
+            is_on_hold: false,
+            shipping_charged_cents: None,
+            ship_by: None,
+            lines,
+            confirm_started: true,
+            actor_device: None,
+        })
+        .unwrap();
+    }
+
+    fn line_price(l: &ShopLedger, line_id: &str) -> i64 {
+        l.snapshot()
+            .unwrap()
+            .orders
+            .into_iter()
+            .flat_map(|o| o.lines)
+            .find(|x| x.id == line_id)
+            .unwrap()
+            .unit_price_cents
+    }
+
+    fn new_order(l: &mut ShopLedger, name: &str, opts: LineOptions) -> crate::Order {
+        let snap = l
+            .create_order_with(
+                crate::CreateOrderInput {
+                    customer_name: name.into(),
+                    customer_email: String::new(),
+                    product_id: "prod-demo-widget".into(),
+                    quantity: 1,
+                    is_rush: false,
+                    custom_text: None,
+                },
+                opts,
+            )
+            .unwrap();
+        snap.orders
+            .into_iter()
+            .find(|o| o.customer_name == name)
+            .unwrap()
+    }
+
+    fn opts(inc: &[&str], price: Option<i64>) -> LineOptions {
+        LineOptions {
+            included_part_ids: if inc.is_empty() { None } else { Some(ids(inc)) },
+            unit_price_cents: price,
+        }
+    }
+
+    #[test]
+    fn sum_priced_partial_lines_charge_only_the_included_parts() {
+        let mut l = ShopLedger::open_in_memory().unwrap();
+        // Read the demo part costs instead of assuming them.
+        let costs: Vec<(String, f64)> = prints_parts(&l.conn, "prod-demo-widget")
+            .unwrap()
+            .into_iter()
+            .map(|p| (p.id, p.unit_cost))
+            .collect();
+        let cents = |id: &str| {
+            crate::part_cost::sum_price_cents(costs.iter().filter(|c| c.0 == id).map(|c| c.1))
+        };
+        l.conn
+            .execute(
+                "UPDATE products SET price_mode = 'sum' WHERE id = 'prod-demo-widget'",
+                [],
+            )
+            .unwrap();
+        let full = l
+            .conn
+            .query_row(
+                "SELECT price_cents FROM products WHERE id = 'prod-demo-widget'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap();
+        // A typed price is ignored for Sum products.
+        let o = new_order(&mut l, "Sum lid", opts(&["part-demo-lid"], Some(1)));
+        assert_eq!(o.lines[0].unit_price_cents, cents("part-demo-lid"));
+        let o = new_order(&mut l, "Sum all", opts(&[], None));
+        assert_eq!(o.lines[0].unit_price_cents, full);
+        // Edit Order: switching to the other part reprices from part costs.
+        let lid = o.lines[0].id.clone();
+        edit(
+            &mut l,
+            &o.id,
+            edit_line(&lid, Some(ids(&["part-demo-base"])), None),
+        );
+        assert_eq!(line_price(&l, &lid), cents("part-demo-base"));
+        // Back to every part: the product price.
+        edit(&mut l, &o.id, edit_line(&lid, None, None));
+        assert_eq!(line_price(&l, &lid), full);
+    }
+
+    #[test]
+    fn fixed_priced_partial_lines_keep_the_product_price_unless_typed() {
+        let mut l = ShopLedger::open_in_memory().unwrap();
+        let full = l
+            .conn
+            .query_row(
+                "SELECT price_cents FROM products WHERE id = 'prod-demo-widget'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap();
+        let o = new_order(&mut l, "Fixed lid", opts(&["part-demo-lid"], None));
+        assert_eq!(o.lines[0].unit_price_cents, full);
+        let o = new_order(
+            &mut l,
+            "Fixed typed",
+            opts(&["part-demo-lid"], Some(full / 4)),
+        );
+        assert_eq!(o.lines[0].unit_price_cents, full / 4);
+        // A typed price on a full line is ignored.
+        let o = new_order(&mut l, "Fixed full", opts(&[], Some(full / 4)));
+        assert_eq!(o.lines[0].unit_price_cents, full);
+        // Negative prices are refused.
+        let bad = l.create_order_with(
+            crate::CreateOrderInput {
+                customer_name: "Bad".into(),
+                customer_email: String::new(),
+                product_id: "prod-demo-widget".into(),
+                quantity: 1,
+                is_rush: false,
+                custom_text: None,
+            },
+            opts(&["part-demo-lid"], Some(-1)),
+        );
+        assert!(bad.is_err());
+
+        // Edit Order: a typed price on a partial line is saved and logged.
+        let lid = o.lines[0].id.clone();
+        edit(
+            &mut l,
+            &o.id,
+            edit_line(&lid, Some(ids(&["part-demo-base"])), Some(full / 2)),
+        );
+        assert_eq!(line_price(&l, &lid), full / 2);
+        edit(
+            &mut l,
+            &o.id,
+            edit_line(&lid, Some(ids(&["part-demo-base"])), Some(full / 5)),
+        );
+        assert_eq!(line_price(&l, &lid), full / 5);
+        let logged = l.snapshot().unwrap().flow_events.iter().any(|e| {
+            e.line_id.as_deref() == Some(lid.as_str()) && e.action_label.contains("price $")
+        });
+        assert!(logged);
+        // Untouched full lines keep their price even when a price is sent.
+        let o2 = new_order(&mut l, "Fixed keep", opts(&[], None));
+        let l2 = o2.lines[0].id.clone();
+        l.conn
+            .execute(
+                "UPDATE order_lines SET unit_price_cents = 123 WHERE id = ?1",
+                params![l2],
+            )
+            .unwrap();
+        edit(&mut l, &o2.id, edit_line(&l2, None, Some(5)));
+        assert_eq!(line_price(&l, &l2), 123);
+    }
+
+    #[test]
+    fn website_lines_keep_the_shop_price_when_parts_change() {
+        let mut l = ShopLedger::open_in_memory().unwrap();
+        let mut input = website(
+            "prod-demo-widget",
+            "cs_price_1",
+            Some(ids(&["part-demo-lid"])),
+        );
+        input.lines[0].quantity = 1;
+        let lines = imported_lines(&mut l, &input);
+        let line = &lines[0];
+        assert_eq!(line.unit_price_cents, 777);
+        edit(&mut l, &line.order_id, edit_line(&line.id, None, Some(1)));
+        assert_eq!(line_price(&l, &line.id), 777);
+        // Ticking the base back on added its unit.
+        let units = l
+            .snapshot()
+            .unwrap()
+            .orders
+            .into_iter()
+            .flat_map(|o| o.lines)
+            .find(|x| x.id == line.id)
+            .unwrap()
+            .units;
+        assert_eq!(units.len(), 2);
     }
 }
