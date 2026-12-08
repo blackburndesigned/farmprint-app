@@ -1449,6 +1449,7 @@ impl ShopLedger {
         opts: line_parts::LineOptions,
     ) -> CoreResult<ShopSnapshot> {
         line_parts::check_not_empty(opts.included_part_ids.as_deref())?;
+        line_parts::check_price(opts.unit_price_cents)?;
         let now = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let oid = format!(
             "ord-{}",
@@ -1460,7 +1461,7 @@ impl ShopLedger {
         );
         let raw_uuid = Uuid::new_v4().simple().to_string().to_uppercase();
         let code = format!("FP-{}-{}", &raw_uuid[..4], &raw_uuid[4..8]);
-        let (resolved_pid, prod_name, price_cents): (String, String, i64) = self
+        let (resolved_pid, prod_name, _product_price): (String, String, i64) = self
             .conn
             .query_row(
                 "SELECT id, name, price_cents FROM products WHERE id = ?1",
@@ -1474,6 +1475,17 @@ impl ShopLedger {
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
             })?;
+
+        // A partial line's price follows the product's price mode (line_parts).
+        let all_parts = line_parts::prints_parts(&self.conn, &resolved_pid)?;
+        let all_ids: Vec<&str> = all_parts.iter().map(|p| p.id.as_str()).collect();
+        let included = line_parts::normalize_included(&all_ids, opts.included_part_ids.as_deref());
+        let price_cents = line_parts::line_price_cents(
+            &self.conn,
+            &resolved_pid,
+            included.as_deref(),
+            opts.unit_price_cents,
+        )?;
 
         // Shipping comes from the shop's own settings, never a built-in number.
         // Charged: the flat rate when shipping is enabled (0 when the order
@@ -1497,9 +1509,6 @@ impl ShopLedger {
             params![oid, code, input.customer_name, input.customer_email, if input.is_rush { 1 } else { 0 }, now, shipping_charged_cents, shipping_cost_cents],
         )?;
 
-        let all_parts = line_parts::prints_parts(&self.conn, &resolved_pid)?;
-        let all_ids: Vec<&str> = all_parts.iter().map(|p| p.id.as_str()).collect();
-        let included = line_parts::normalize_included(&all_ids, opts.included_part_ids.as_deref());
         let included_json = line_parts::included_json(included.as_deref());
         let parts: Vec<(String, String, String)> =
             line_parts::line_unit_parts(&all_parts, |p| p.id.as_str(), included.as_deref())
@@ -2986,6 +2995,7 @@ impl ShopLedger {
         opts: line_parts::LineOptions,
     ) -> CoreResult<ShopSnapshot> {
         line_parts::check_not_empty(opts.included_part_ids.as_deref())?;
+        line_parts::check_price(opts.unit_price_cents)?;
         let qty = quantity.max(1);
         let now = Utc::now().to_rfc3339();
         let (prod_name, price_cents): (String, i64) = self
@@ -3000,6 +3010,14 @@ impl ShopLedger {
         let all_parts = line_parts::prints_parts(&self.conn, product_id)?;
         let all_ids: Vec<&str> = all_parts.iter().map(|p| p.id.as_str()).collect();
         let included = line_parts::normalize_included(&all_ids, opts.included_part_ids.as_deref());
+        // A missing product keeps the old fallback price above.
+        let price_cents = line_parts::line_price_cents(
+            &self.conn,
+            product_id,
+            included.as_deref(),
+            opts.unit_price_cents,
+        )
+        .unwrap_or(price_cents);
         Self::reopen_if_finished_tx(&self.conn, order_id, &now)?;
         self.conn.execute(
             "INSERT INTO order_lines (id, order_id, product_id, item_label, quantity, unit_price_cents, custom_text, included_part_ids_json)

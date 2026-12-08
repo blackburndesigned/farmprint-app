@@ -1295,6 +1295,7 @@ fn line_options(args: &Value) -> fp_core::line_parts::LineOptions {
     fp_core::line_parts::LineOptions {
         included_part_ids: pick("included_part_ids", "includedPartIds")
             .and_then(|v| serde_json::from_value(v).ok()),
+        unit_price_cents: pick("unit_price_cents", "unitPriceCents").and_then(|v| v.as_i64()),
     }
 }
 
