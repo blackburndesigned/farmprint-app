@@ -1,4 +1,5 @@
 import React, { useMemo, useState } from "react";
+import { lineLabel } from "../../orderLabels";
 import { actorDevice } from "../../deviceLabel";
 import { getProcessSteps, printerAccent, stepLabel, useShopSettings } from "../../settingsStore";
 import { outlineReplacesRing } from "../../thumbnailOutline";
@@ -243,8 +244,8 @@ export const ShopOrderCard: React.FC<{
                 }}
               >
                 {line
-                  ? line.item_label || line.product_name
-                  : primaryLine?.product_name || "Product"}
+                  ? lineLabel(line, undefined, true)
+                  : primaryLine ? lineLabel(primaryLine) : "Product"}
                 {primaryLine && primaryLine.quantity > 1 ? ` ×${primaryLine.quantity}` : ""}
               </div>
               <span

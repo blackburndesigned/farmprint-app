@@ -10,6 +10,7 @@ import { FAILURE_REASONS, confirmRemovePrinter, notifyError } from "../../uiFeed
 import { LANE_COLORS, PartTile64, type PrintersQueueCommonProps, prefersLightOnHex } from "./printersShared";
 import { lineForUnit, unitsProductHeading } from "../../orderLabels";
 import { groupLaneUnits, laneCountLabel } from "./laneGroups";
+import { productForOrderLine } from "../../lineParts";
 import { isThumbnailOnlyPart } from "../../partThumbnails";
 import { Check, Circle, CircleDot, Palette, X } from "lucide-react";
 import { Icon } from "../../icons";
@@ -202,7 +203,8 @@ export const PrintersView: React.FC<PrintersQueueCommonProps> = ({
 
   const renderSliceComposite40 = (order?: Order, line?: OrderLine, unit?: PartUnit) => {
     const prod = line ? productById.get(line.product_id) : unit ? productById.get(unit.product_id) : undefined;
-    const parts = prod?.parts.map((pt) => ({
+    // Parts left out of the line are not drawn.
+    const parts = (prod && line ? productForOrderLine(prod, line) : prod)?.parts.map((pt) => ({
       partName: pt.name,
       colorHex: line?.units.find((u) => u.part_id === pt.id || u.part_name === pt.name)?.filament_hex || unit?.filament_hex || "#1B1D21",
       visible: true,

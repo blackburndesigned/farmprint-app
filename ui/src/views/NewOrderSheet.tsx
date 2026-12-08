@@ -40,6 +40,7 @@ import {
   typedPriceToSend,
 } from "../lineParts";
 import { priceModeOf } from "../partCost";
+import { linePartsSuffix } from "../orderLabels";
 import type { CameraState } from "../viewportCamera";
 import { Trash2, User } from "lucide-react";
 import { Icon } from "../icons";
@@ -984,7 +985,7 @@ export const NewOrderSheet: React.FC<{
                 <button key={l.id} aria-label={`${l.product.name}, quantity ${qtyOf(l)}`} aria-pressed={sel} onClick={() => { if (!sel) { setActiveLineId(l.id); resetSelection(); } }}
                   style={{ borderRadius: 999, padding: "4px 10px", fontSize: 12, fontWeight: sel ? 600 : 400, cursor: "pointer", whiteSpace: "nowrap", color: "inherit",
                     background: sel ? "rgba(10,132,255,0.18)" : "rgba(255,255,255,0.06)", border: sel ? "1.5px solid #0a84ff" : "1.5px solid transparent" }}>
-                  {l.product.name} <span style={{ color: secondary }}>×{qtyOf(l)}</span>
+                  {l.product.name}{linePartsSuffix({ included_part_ids: includedPartIds(l.product, l.excludedPartIds) }, l.product.parts)} <span style={{ color: secondary }}>×{qtyOf(l)}</span>
                 </button>
               );
             })}

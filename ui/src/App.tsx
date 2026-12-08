@@ -1,6 +1,7 @@
 import { FilamentLibrarySheet } from "./components/FilamentLibrarySheet";
 import { loadShopSettings, setShopSettings, stepLabel, useShopSettings } from "./settingsStore";
 import { countedUnits, isOrderFinished, pictureOnlyFor, unfinishedUnits } from "./orderClosed";
+import { setLabelCatalog } from "./orderLabels";
 import { SetupWizard, needsSetup } from "./components/SetupWizard";
 import { AppLockStatus, LockScreen, effectiveLockMethod, fetchLockStatus } from "./components/AppLock";
 import React, { Suspense, useCallback, useEffect, useMemo, useState } from "react";
@@ -543,6 +544,8 @@ export default function App() {
   );
   const editingOrder = editOrderId ? orderById.get(editOrderId) ?? null : null;
 
+  // Partial line labels ("· without Lid") read part names from the catalog.
+  useMemo(() => setLabelCatalog(snapshot.products), [snapshot.products]);
   const productById = useMemo(
     () => new Map<string, Product>(snapshot.products.map((p) => [p.id, p])),
     [snapshot.products]
