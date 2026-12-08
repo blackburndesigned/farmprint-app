@@ -30,6 +30,9 @@ pub const ORDER_SHIP_COLUMNS: [(&str, &str); 5] = [
 /// Website order ingest (2026-11-18): nullable, additive. Schema version unchanged (3).
 pub const ORDER_REMOTE_COLUMNS: [(&str, &str); 1] = [("remote_id", "TEXT")];
 pub const ORDER_LINE_VIEW_COLUMNS: [(&str, &str); 1] = [("view_camera_json", "TEXT")];
+/// Parts an order line includes (2026-12-07): nullable, additive. NULL = all of the
+/// product's Prints parts (every existing line). Schema version unchanged (3).
+pub const ORDER_LINE_PARTS_COLUMNS: [(&str, &str); 1] = [("included_part_ids_json", "TEXT")];
 /// Batch undo (2026-11-18): nullable, additive. Schema version unchanged (3).
 /// `prev_*` hold the unit's values before the event, so Undo restores them exactly.
 pub const FLOW_UNDO_COLUMNS: [(&str, &str); 6] = [
@@ -85,6 +88,7 @@ pub fn init_schema(conn: &Connection) -> CoreResult<()> {
     add_missing_columns(conn, "orders", &ORDER_SHIP_COLUMNS)?;
     add_missing_columns(conn, "orders", &ORDER_REMOTE_COLUMNS)?;
     add_missing_columns(conn, "order_lines", &ORDER_LINE_VIEW_COLUMNS)?;
+    add_missing_columns(conn, "order_lines", &ORDER_LINE_PARTS_COLUMNS)?;
     add_missing_columns(conn, "flow_events", &FLOW_UNDO_COLUMNS)?;
     add_missing_columns(conn, "printers", &PRINTER_BED_COLUMNS)?;
     add_missing_columns(conn, "printers", &PRINTER_CLEARANCE_COLUMNS)?;
