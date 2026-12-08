@@ -5,6 +5,7 @@ import { Order, OrderLine, OverstockItem, PartUnit, Product, ShopSnapshot } from
 import { ProductCompositeThumbnail3D } from "../../components/PartThumbnail3D";
 import { OrderLinePicture } from "../../orderLineThumbs";
 import { orderProductHeading } from "../../orderLabels";
+import { productForOrderLine } from "../../lineParts";
 import { StatusLegendHeader } from "../OrdersAndonViews";
 import { csvText, notifyBanner, notifyError, saveTextFile } from "../../uiFeedback";
 import { PartTile64, type PrintersQueueCommonProps, type SuggestedPrintGroup, isPrinterReadyFirst, prefersLightOnHex } from "./printersShared";
@@ -63,8 +64,9 @@ const OrderGroupThumb: React.FC<{
 }> = ({ ord, snapshot, productById, allOrdUnits }) => {
   const thumbsFor = (line: OrderLine) => {
     const prod = productById.get(line.product_id) || snapshot.products.find((p) => p.id === line.product_id);
+    // Parts left out of the line are not drawn.
     return (
-      prod?.parts.map((pt) => ({
+      (prod ? productForOrderLine(prod, line) : prod)?.parts.map((pt) => ({
         partName: pt.name,
         colorHex:
           line.units.find((u) => u.part_id === pt.id || u.part_name === pt.name)?.filament_hex ||

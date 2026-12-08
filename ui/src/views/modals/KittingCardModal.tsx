@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
+import { lineLabel } from "../../orderLabels";
 import { createPortal } from "react-dom";
 import { BrandLogo } from "../../components/BrandLogo";
 import { printCurrentWindow } from "../../tauriInvoke";
@@ -346,7 +347,7 @@ const KittingLineBlock: React.FC<{ order: Order; block: KittingBlock; z: Kitting
       }}
     >
       <span>
-        #{block.line + 1} · {line.quantity}× {line.product_name}
+        #{block.line + 1} · {line.quantity}× {lineLabel(line)}
         {block.continued && <span style={{ fontWeight: 600, color: "#475569" }}> (continued)</span>}
       </span>
       {block.continued ? (

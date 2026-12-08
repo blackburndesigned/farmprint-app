@@ -1,4 +1,5 @@
 import React, { Suspense } from "react";
+import { lineLabel } from "../../orderLabels";
 import { getProcessSteps } from "../../settingsStore";
 import { invoke } from "../../tauriInvoke";
 import { isThumbnailOnlyUnit } from "../../partThumbnails";
@@ -273,7 +274,7 @@ export const OrderDetailLineCard: React.FC<{
       >
         <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
           <span style={{ fontWeight: 700, fontSize: 15, color: "#f8fafc" }}>
-            {line.product_name}
+            {lineLabel(line, productById.get(line.product_id)?.parts)}
           </span>
           {line.custom_text && (
             <span
@@ -305,7 +306,7 @@ export const OrderDetailLineCard: React.FC<{
             const st = e.target.value as string;
             if (!st) return;
             setConfirmTarget({
-              label: `${line.quantity}× ${line.product_name} (${trackedUnits.length} parts)`,
+              label: `${line.quantity}× ${lineLabel(line, productById.get(line.product_id)?.parts)} (${trackedUnits.length} parts)`,
               unitIds: trackedUnits.map((u) => u.id),
               toState: st,
             });
@@ -418,7 +419,7 @@ export const OrderDetailLineCard: React.FC<{
                 style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: 12, padding: 20, borderRadius: 18, background: "#1c1c1e", border: "1px solid rgba(255,255,255,0.12)" }}>
                 <div style={{ display: "flex", width: "100%", justifyContent: "space-between", alignItems: "center", gap: 16 }}>
                   <div style={{ minWidth: 0 }}>
-                    <div style={{ fontSize: 18, fontWeight: 700, color: "#f8fafc" }}>{line.product_name}</div>
+                    <div style={{ fontSize: 18, fontWeight: 700, color: "#f8fafc" }}>{lineLabel(line, productById.get(line.product_id)?.parts)}</div>
                     <div style={{ fontSize: 13, color: "rgba(235,235,245,0.7)" }}>
                       {selectedOrder.customer_name}{line.custom_text ? ` · “${line.custom_text}”` : ""}
                     </div>

@@ -6,7 +6,7 @@ import { orderAgeBadge } from "../../uiFeedback";
 import { LazyMount } from "../../components/LazyMount";
 import { unitMatchesStep } from "./orderStatus";
 import { StatusLegendHeader } from "./StatusLegendHeader";
-import { orderProductHeading } from "../../orderLabels";
+import { lineLabel, orderProductHeading } from "../../orderLabels";
 import { ShopOrderCard } from "./ShopOrderCard";
 
 export const AndonBoardView: React.FC<{
@@ -269,7 +269,7 @@ export const AndonBoardView: React.FC<{
                         {order.customer_name}
                       </div>
                       <div style={{ fontSize: 12.5, color: "rgba(235,235,245,0.68)" }}>
-                        {(line?.product_name || orderProductHeading(order.lines))} · {matchingUnits.length} part(s)
+                        {(line ? lineLabel(line) : orderProductHeading(order.lines))} · {matchingUnits.length} part(s)
                       </div>
                     </div>
                     </LazyMount>
