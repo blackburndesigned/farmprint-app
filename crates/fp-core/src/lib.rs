@@ -3,6 +3,7 @@ pub mod clearance;
 pub mod delta;
 pub mod feeders;
 pub mod insights;
+pub mod line_parts;
 pub mod models;
 pub mod order_edit;
 pub mod part_cost;
@@ -1599,6 +1600,7 @@ impl ShopLedger {
             line: &'a WebsiteLineImport,
             product_name: String,
             parts: Vec<(String, String, String)>,
+            included_json: Option<String>,
         }
         let mut resolved: Vec<Resolved> = Vec::new();
         for line in &input.lines {
@@ -1619,6 +1621,10 @@ impl ShopLedger {
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
             drop(stmt);
+            // The shop option's parts are saved on the line (NULL when they cover every
+            // Prints part), so later edits keep the line to those parts.
+            let all_ids: Vec<&str> = parts.iter().map(|(id, _, _)| id.as_str()).collect();
+            let included = line_parts::normalize_included(&all_ids, line.only_part_ids.as_deref());
             let parts = match &line.only_part_ids {
                 Some(ids) => parts
                     .into_iter()
@@ -1630,6 +1636,7 @@ impl ShopLedger {
                 line,
                 product_name,
                 parts,
+                included_json: line_parts::included_json(included.as_deref()),
             });
         }
         if resolved.is_empty() {
@@ -1691,9 +1698,9 @@ impl ShopLedger {
                 let lid = format!("line-{}-{}", oid, n);
                 let item_label = format!("{} #{}", title, n);
                 tx.execute(
-                    "INSERT INTO order_lines (id, order_id, product_id, item_label, quantity, unit_price_cents, custom_text, view_camera_json)
-                     VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7)",
-                    params![lid, oid, r.line.product_id, item_label, r.line.unit_price_cents.max(0), r.line.custom_text, vcam_json],
+                    "INSERT INTO order_lines (id, order_id, product_id, item_label, quantity, unit_price_cents, custom_text, view_camera_json, included_part_ids_json)
+                     VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7, ?8)",
+                    params![lid, oid, r.line.product_id, item_label, r.line.unit_price_cents.max(0), r.line.custom_text, vcam_json, r.included_json],
                 )?;
                 for (partid, part_name, default_fid) in &r.parts {
                     let fid = r
@@ -2393,7 +2400,8 @@ impl ShopLedger {
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut line_stmt = self.conn.prepare(
-            "SELECT id, order_id, product_id, item_label, quantity, unit_price_cents, custom_text, view_camera_json
+            "SELECT id, order_id, product_id, item_label, quantity, unit_price_cents, custom_text, view_camera_json,
+                    included_part_ids_json
              FROM order_lines ORDER BY id",
         )?;
         let line_rows = line_stmt
@@ -2410,6 +2418,7 @@ impl ShopLedger {
                     r.get::<_, Option<String>>(7)?
                         .and_then(|j| serde_json::from_str::<ViewCamera>(&j).ok())
                         .filter(ViewCamera::is_valid),
+                    line_parts::parse_included_json(r.get::<_, Option<String>>(8)?.as_deref()),
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -2448,97 +2457,102 @@ impl ShopLedger {
                     .unwrap_or(&[])
                     .iter()
                     .copied()
-                    .map(|(lid, _, pid, ilabel, qty, price_cents, ctext, vcam)| {
-                        let prod_name = product_map
-                            .get(pid)
-                            .map(|p| p.name.clone())
-                            .unwrap_or_else(|| pid.clone());
-                        let units: Vec<PartUnit> = units_by_line
-                            .get(lid.as_str())
-                            .map(|v| v.as_slice())
-                            .unwrap_or(&[])
-                            .iter()
-                            .copied()
-                            .filter(|(_, _, l, _, partid, _, _, _, _, _, _, _)| {
-                                if l != lid {
-                                    return false;
-                                }
-                                if let Some(cp) = part_map.get(partid) {
-                                    cp.is_tracked && !cp.is_color_only
-                                } else {
-                                    true
-                                }
-                            })
-                            .map(
-                                |(
-                                    uid,
-                                    _,
-                                    _,
-                                    upid,
-                                    partid,
-                                    u_idx,
-                                    fid,
-                                    st,
-                                    prn_id,
-                                    job_id,
-                                    reprints,
-                                    upd,
-                                )| {
-                                    let cpart = part_map.get(partid);
-                                    let fil = filament_map.get(fid);
-                                    let prn_name = prn_id
-                                        .as_ref()
-                                        .and_then(|id| printer_name_map.get(id).cloned());
-                                    PartUnit {
-                                        id: uid.clone(),
-                                        order_id: oid.clone(),
-                                        order_code: order_code.clone(),
-                                        customer_name: customer_name.clone(),
-                                        line_id: lid.clone(),
-                                        line_label: ilabel.clone(),
-                                        product_id: upid.clone(),
-                                        product_name: prod_name.clone(),
-                                        part_id: partid.clone(),
-                                        part_name: cpart
-                                            .map(|p| p.name.clone())
-                                            .unwrap_or_else(|| partid.clone()),
-                                        unit_index: *u_idx,
-                                        filament_id: fid.clone(),
-                                        filament_name: fil
-                                            .map(|f| f.name.clone())
-                                            .unwrap_or_default(),
-                                        filament_hex: fil
-                                            .map(|f| f.hex.clone())
-                                            .unwrap_or_else(|| "#888888".to_string()),
-                                        filament_material: fil
-                                            .map(|f| f.material.clone())
-                                            .unwrap_or_default(),
-                                        state: st.clone(),
-                                        printer_id: prn_id.clone(),
-                                        printer_name: prn_name,
-                                        plate_job_id: job_id.clone(),
-                                        reprint_count: *reprints,
-                                        unit_cost: cpart.map(|p| p.unit_cost).unwrap_or(0.5),
-                                        print_minutes: cpart.map(|p| p.print_minutes).unwrap_or(20),
-                                        grams: cpart.map(|p| p.grams).unwrap_or(10.0),
-                                        updated_at: upd.clone(),
+                    .map(
+                        |(lid, _, pid, ilabel, qty, price_cents, ctext, vcam, included)| {
+                            let prod_name = product_map
+                                .get(pid)
+                                .map(|p| p.name.clone())
+                                .unwrap_or_else(|| pid.clone());
+                            let units: Vec<PartUnit> = units_by_line
+                                .get(lid.as_str())
+                                .map(|v| v.as_slice())
+                                .unwrap_or(&[])
+                                .iter()
+                                .copied()
+                                .filter(|(_, _, l, _, partid, _, _, _, _, _, _, _)| {
+                                    if l != lid {
+                                        return false;
                                     }
-                                },
-                            )
-                            .collect();
-                        OrderLine {
-                            id: lid.clone(),
-                            order_id: oid.clone(),
-                            product_id: pid.clone(),
-                            product_name: prod_name,
-                            item_label: ilabel.clone(),
-                            quantity: *qty,
-                            unit_price_cents: *price_cents,
-                            custom_text: ctext.clone(),
-                            view_camera: *vcam,
-                            units,
-                        }
-                    })
+                                    if let Some(cp) = part_map.get(partid) {
+                                        cp.is_tracked && !cp.is_color_only
+                                    } else {
+                                        true
+                                    }
+                                })
+                                .map(
+                                    |(
+                                        uid,
+                                        _,
+                                        _,
+                                        upid,
+                                        partid,
+                                        u_idx,
+                                        fid,
+                                        st,
+                                        prn_id,
+                                        job_id,
+                                        reprints,
+                                        upd,
+                                    )| {
+                                        let cpart = part_map.get(partid);
+                                        let fil = filament_map.get(fid);
+                                        let prn_name = prn_id
+                                            .as_ref()
+                                            .and_then(|id| printer_name_map.get(id).cloned());
+                                        PartUnit {
+                                            id: uid.clone(),
+                                            order_id: oid.clone(),
+                                            order_code: order_code.clone(),
+                                            customer_name: customer_name.clone(),
+                                            line_id: lid.clone(),
+                                            line_label: ilabel.clone(),
+                                            product_id: upid.clone(),
+                                            product_name: prod_name.clone(),
+                                            part_id: partid.clone(),
+                                            part_name: cpart
+                                                .map(|p| p.name.clone())
+                                                .unwrap_or_else(|| partid.clone()),
+                                            unit_index: *u_idx,
+                                            filament_id: fid.clone(),
+                                            filament_name: fil
+                                                .map(|f| f.name.clone())
+                                                .unwrap_or_default(),
+                                            filament_hex: fil
+                                                .map(|f| f.hex.clone())
+                                                .unwrap_or_else(|| "#888888".to_string()),
+                                            filament_material: fil
+                                                .map(|f| f.material.clone())
+                                                .unwrap_or_default(),
+                                            state: st.clone(),
+                                            printer_id: prn_id.clone(),
+                                            printer_name: prn_name,
+                                            plate_job_id: job_id.clone(),
+                                            reprint_count: *reprints,
+                                            unit_cost: cpart.map(|p| p.unit_cost).unwrap_or(0.5),
+                                            print_minutes: cpart
+                                                .map(|p| p.print_minutes)
+                                                .unwrap_or(20),
+                                            grams: cpart.map(|p| p.grams).unwrap_or(10.0),
+                                            updated_at: upd.clone(),
+                                        }
+                                    },
+                                )
+                                .collect();
+                            OrderLine {
+                                id: lid.clone(),
+                                order_id: oid.clone(),
+                                product_id: pid.clone(),
+                                product_name: prod_name,
+                                item_label: ilabel.clone(),
+                                quantity: *qty,
+                                unit_price_cents: *price_cents,
+                                custom_text: ctext.clone(),
+                                view_camera: *vcam,
+                                included_part_ids: included.clone(),
+                                units,
+                            }
+                        },
+                    )
                     .collect();
 
                 let all_order_units: Vec<&PartUnit> =

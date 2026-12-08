@@ -152,6 +152,11 @@ pub struct OrderLine {
     /// `None` for manual orders and 2D-only products (UI uses the product's default angle).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view_camera: Option<ViewCamera>,
+    /// The catalog part ids this line includes (`order_lines.included_part_ids_json`).
+    /// `None` = all of the product's Prints parts. Left out of JSON when `None`, so the
+    /// order hash of existing orders is unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub included_part_ids: Option<Vec<String>>,
     pub units: Vec<PartUnit>,
 }
 
