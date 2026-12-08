@@ -26,7 +26,20 @@ import { useShopSettings } from "../settingsStore";
 import { CatalogPart, FilamentSwatch, Order, Product, ShopSnapshot } from "../types";
 import { PartThumb, ProductCompositeThumb } from "../partThumbnails";
 import { isPictureOnlyCatalogPart, previewColorsForProduct, previewCompositeParts } from "../previewColors";
-import { OrderPaintSource, OrderThumbnailCapture, OrderViewport3D, OrderViewport3DHandle, orderLinePaintJson, renderOrderThumbnail } from "../components/OrderViewport3D";
+import { OrderPaintSource, OrderThumbnailCapture, OrderViewport3D, OrderViewport3DHandle, loadOrderModel, orderLinePaintJson, renderOrderThumbnail } from "../components/OrderViewport3D";
+import {
+  canChooseParts,
+  dollars,
+  includedPartIds,
+  isPartial,
+  linePriceCents,
+  priceTextCents,
+  printsParts,
+  productForLine,
+  toggleExcluded,
+  typedPriceToSend,
+} from "../lineParts";
+import { priceModeOf } from "../partCost";
 import type { CameraState } from "../viewportCamera";
 import { Trash2, User } from "lucide-react";
 import { Icon } from "../icons";
@@ -37,6 +50,7 @@ import {
   OrderDraftLine,
   OrderEditPlan,
   orderEditPayload,
+  partsChanged,
   shippingCents,
   startedByPart,
 } from "./orderEditDraft";
@@ -186,6 +200,26 @@ export const NewOrderSheet: React.FC<{
   const activeLine: DraftLine | undefined = draftLines[activeIndex];
   const product = activeLine?.product;
   const colorParts = product ? colorPartsOf(product) : [];
+  // The product as this line shows it: unticked parts are hidden in the preview and pictures.
+  const excludedKey = (activeLine?.excludedPartIds ?? []).join(",");
+  const shownProduct = useMemo(
+    () => (product ? productForLine(product, activeLine?.excludedPartIds) : undefined),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [product, excludedKey]
+  );
+  const [partsNote, setPartsNote] = useState<string | null>(null);
+  useEffect(() => { setPartsNote(null); }, [activeLine?.id]);
+  // The part the product's inscription sits on (from its saved 3D setup), to warn when unticked.
+  const [inscriptionTarget, setInscriptionTarget] = useState<{ productId: string; name: string } | null>(null);
+  useEffect(() => {
+    if (!product) return;
+    let alive = true;
+    loadOrderModel(product, filaments)
+      .then((m) => { if (alive) setInscriptionTarget({ productId: product.id, name: m.inscription.targetPartName || "" }); })
+      .catch(() => { if (alive) setInscriptionTarget(null); });
+    return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [product?.id]);
   const isMultiLine = draftLines.length > 1;
   const unitBurstCount = draftLines.reduce((s, l) => s + qtyOf(l), 0);
   const isPickerOpen = pickerPartId !== null || showPickerForSelection;
@@ -201,6 +235,20 @@ export const NewOrderSheet: React.FC<{
   // Edit Order: parts of the active line that already started (they keep their state).
   const startedParts = useMemo(() => startedByPart(editOrder, activeLine?.lineId), [editOrder, activeLine?.lineId]);
   const activeStarted = [...startedParts.values()].reduce((a, b) => a + b, 0);
+  // Include ticks: only for products with more than one Prints part.
+  const choosableParts = !!activeLine && canChooseParts(activeLine.product);
+  const printsCount = activeLine ? printsParts(activeLine.product).length : 0;
+  const includedCount = activeLine
+    ? printsParts(activeLine.product).filter((p) => !activeLine.excludedPartIds?.includes(p.id)).length
+    : 0;
+  const activePartial = !!activeLine && isPartial(activeLine.product, activeLine.excludedPartIds);
+  const togglePart = (partId: string) => {
+    if (!activeLine) return;
+    const r = toggleExcluded(activeLine.product, activeLine.excludedPartIds, partId);
+    setPartsNote(r.refused ?? null);
+    if (r.refused) return;
+    updateActive((l) => ({ ...l, excludedPartIds: r.excluded }));
+  };
   // Edit Order: start a loaded line's 3D view from its saved picture's camera (or the
   // website customer's angle) the first time it's shown.
   const loadedLine = activeLine?.lineId ? editOrder?.lines.find((l) => l.id === activeLine.lineId) : undefined;
@@ -210,6 +258,14 @@ export const NewOrderSheet: React.FC<{
   // A loaded line that has an inscription keeps the field even if the product's setting
   // changed since, so the text can still be seen and edited.
   const showInscription = !!activeLine && (activeLine.product.supports_custom_text || !!loadedLine?.custom_text);
+  // The inscription's part was unticked: the letters have nowhere to go, so warn and hide them.
+  const inscriptionPartOut = (() => {
+    if (!activeLine || !inscriptionTarget || inscriptionTarget.productId !== activeLine.product.id) return null;
+    const name = inscriptionTarget.name.trim().toLowerCase();
+    if (!name) return null;
+    const pt = printsParts(activeLine.product).find((p) => p.name.trim().toLowerCase() === name);
+    return pt && activeLine.excludedPartIds?.includes(pt.id) ? pt.name : null;
+  })();
 
   const paintColors = useMemo(() => filaments.map((f) => ({ id: f.id, name: f.name, hex: f.hex })), [filaments]);
 
@@ -366,6 +422,8 @@ export const NewOrderSheet: React.FC<{
       quantity: first.qty,
       customText: first.line.customText.trim() || null,
       rush: isRush,
+      includedPartIds: includedPartIds(first.line.product, first.line.excludedPartIds),
+      unitPriceCents: typedPriceToSend(first.line.product, first.line.excludedPartIds, first.line.linePriceText),
     });
     const created = snap.orders.find((o) => !currentBefore.has(o.id));
     if (!created) return snap;
@@ -387,6 +445,8 @@ export const NewOrderSheet: React.FC<{
         quantity: r.qty,
         customText: r.line.customText.trim() || null,
         filamentOverrides: r.filamentMap,
+        includedPartIds: includedPartIds(r.line.product, r.line.excludedPartIds),
+        unitPriceCents: typedPriceToSend(r.line.product, r.line.excludedPartIds, r.line.linePriceText),
       });
     }
     if (notes.trim() || isOnHold || shipBy) {
@@ -404,6 +464,8 @@ export const NewOrderSheet: React.FC<{
     if (!customerName.trim()) { setValidationError("Customer / name is required"); return false; }
     if (!draftLines.length) { setValidationError("Add at least one product"); return false; }
     if (isEdit && Number.isNaN(shippingCents(shippingText))) { setValidationError("Shipping must be an amount like 5.99"); return false; }
+    const badPrice = draftLines.find((l) => isPartial(l.product, l.excludedPartIds) && Number.isNaN(priceTextCents(l.linePriceText)));
+    if (badPrice) { setValidationError(`Line price for ${badPrice.product.name} must be an amount like 5.99`); return false; }
     setValidationError(null);
     return true;
   };
@@ -432,7 +494,7 @@ export const NewOrderSheet: React.FC<{
     for (const l of draftLines) {
       try {
         const live = l.id === activeLine?.id ? orderViewportRef.current?.capture(1024) ?? null : null;
-        out.push(live ?? await renderOrderThumbnail(l.product, colorsFor(l), lineCamerasRef.current[camKey(l)] ?? null, { filaments, paint: paintSourceFor(l) }));
+        out.push(live ?? await renderOrderThumbnail(productForLine(l.product, l.excludedPartIds), colorsFor(l), lineCamerasRef.current[camKey(l)] ?? null, { filaments, paint: paintSourceFor(l) }));
       } catch { out.push(null); }
     }
     return out;
@@ -459,11 +521,11 @@ export const NewOrderSheet: React.FC<{
   const editedLineShots = async (): Promise<Array<{ line: DraftLine; shot: OrderThumbnailCapture | null }>> => {
     const out: Array<{ line: DraftLine; shot: OrderThumbnailCapture | null }> = [];
     for (const l of draftLines) {
-      const changed = !l.lineId || !!l.paint || Object.entries(l.partFilaments).some(([pid, f]) => l.initialFilaments?.[pid] !== f);
+      const changed = !l.lineId || !!l.paint || partsChanged(l) || Object.entries(l.partFilaments).some(([pid, f]) => l.initialFilaments?.[pid] !== f);
       if (!changed) continue;
       try {
         const live = l.id === activeLine?.id ? orderViewportRef.current?.capture(1024) ?? null : null;
-        out.push({ line: l, shot: live ?? await renderOrderThumbnail(l.product, colorsFor(l), lineCamerasRef.current[camKey(l)] ?? null, { filaments, paint: paintSourceFor(l) }) });
+        out.push({ line: l, shot: live ?? await renderOrderThumbnail(productForLine(l.product, l.excludedPartIds), colorsFor(l), lineCamerasRef.current[camKey(l)] ?? null, { filaments, paint: paintSourceFor(l) }) });
       } catch { out.push({ line: l, shot: null }); }
     }
     return out;
@@ -552,7 +614,7 @@ export const NewOrderSheet: React.FC<{
           const base = snap;
           snap = await createOneFrom(snap, l, map);
           if (onOrderThumbnails) {
-            const shot = await renderOrderThumbnail(l.product, colorsFor(l, map), lineCamerasRef.current[camKey(l)] ?? null, { filaments, layers: false, paint: paintSourceFor(l) }).catch(() => null);
+            const shot = await renderOrderThumbnail(productForLine(l.product, l.excludedPartIds), colorsFor(l, map), lineCamerasRef.current[camKey(l)] ?? null, { filaments, layers: false, paint: paintSourceFor(l) }).catch(() => null);
             await reportThumbnails(base, snap, [{ line: l, shot }]);
           }
         }
@@ -569,6 +631,8 @@ export const NewOrderSheet: React.FC<{
     let snap = await invoke<ShopSnapshot>("create_order", {
       customerName: customerName.trim(), customerEmail: "", productId: l.product.id, quantity: 1,
       customText: l.customText.trim() || null, rush: isRush,
+      includedPartIds: includedPartIds(l.product, l.excludedPartIds),
+      unitPriceCents: typedPriceToSend(l.product, l.excludedPartIds, l.linePriceText),
     });
     const created = snap.orders.find((o) => !before.has(o.id));
     if (created) {
@@ -638,7 +702,7 @@ export const NewOrderSheet: React.FC<{
   );
 
   const compositeFor = (l: DraftLine) =>
-    previewCompositeParts(l.product, "preview", filaments).map((cp) => {
+    previewCompositeParts(productForLine(l.product, l.excludedPartIds), "preview", filaments).map((cp) => {
       const pt = l.product.parts.find((p) => (cp.partId ? p.id === cp.partId : p.name === cp.partName));
       return pt ? { ...cp, colorHex: hexFor(l, pt) } : cp;
     });
@@ -806,6 +870,11 @@ export const NewOrderSheet: React.FC<{
           <input placeholder="Inscription text" value={activeLine.customText} style={field}
             onChange={(e) => updateActive((l) => ({ ...l, customText: e.target.value }))} />
         )}
+        {showInscription && inscriptionPartOut && (
+          <div style={{ ...caption, color: "#ffd60a" }} role="note">
+            The inscription is on {inscriptionPartOut}, which isn't in this order.
+          </div>
+        )}
       </>)}
       {testBenchEnabled && section("Test bench", <>
         <div style={caption}>Need a pile of cards on All Orders? This splits the current quantity into separate qty-1 orders (max {MAX_UNIT_ORDER_BURST}).</div>
@@ -815,7 +884,39 @@ export const NewOrderSheet: React.FC<{
       {section("Parts", <>
         <div style={caption}>
           {colorParts.length} part(s). Click a part to set filament. {modKey()}-click multi-selects; {modKey()}+Shift-click ranges.
+          {choosableParts && " Untick a part to leave it out of this order."}
         </div>
+        {choosableParts && (
+          <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5 }} data-fp-parts-count="1">
+            <span style={{ fontWeight: 600 }}>{includedCount} of {printsCount} parts in this order</span>
+            {includedCount < printsCount && (
+              <button className="fp-btn fp-btn-sm" onClick={() => { setPartsNote(null); updateActive((l) => ({ ...l, excludedPartIds: [] })); }}>All parts</button>
+            )}
+          </div>
+        )}
+        {partsNote && <div style={{ ...caption, color: "#ff9f0a" }} role="note">{partsNote}</div>}
+        {activePartial && (() => {
+          const website = isEdit && editOrder!.source !== "manual" && !!activeLine.lineId;
+          if (website) {
+            return <div style={caption} data-fp-line-price="website">Website order: keeps the price the shop charged ({dollars(loadedLine?.unit_price_cents ?? 0)} each).</div>;
+          }
+          const typed = priceTextCents(activeLine.linePriceText);
+          const price = linePriceCents(activeLine.product, activeLine.excludedPartIds, typed === null || Number.isNaN(typed) ? null : typed);
+          if (priceModeOf(activeLine.product) === "sum") {
+            return <div style={caption} data-fp-line-price="parts">Price from part costs: {dollars(price.cents)} each.</div>;
+          }
+          return (
+            <>
+              <label style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10, fontSize: 13 }}>
+                Line price
+                <input value={activeLine.linePriceText ?? (activeLine.product.price_cents / 100).toFixed(2)} inputMode="decimal" aria-label="Line price"
+                  data-fp-line-price="typed" style={{ ...field, width: 110, textAlign: "right" }}
+                  onChange={(e) => { const v = e.target.value; updateActive((l) => ({ ...l, linePriceText: v })); }} />
+              </label>
+              <div style={caption}>Each copy, for these parts only. The full product is {dollars(activeLine.product.price_cents)}.</div>
+            </>
+          );
+        })()}
         <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12, flexWrap: "wrap" }}>
           <button className="fp-btn fp-btn-sm" disabled={!colorParts.length || selectedPartIds.size === colorParts.length}
             onClick={() => { setSelectedPartIds(new Set(colorParts.map((p) => p.id))); setAnchor(0); }}>Select all</button>
@@ -832,12 +933,25 @@ export const NewOrderSheet: React.FC<{
           {colorParts.map((pt, index) => {
             const hex = hexFor(activeLine, pt);
             const sel = selectedPartIds.has(pt.id);
+            const tickable = choosableParts && pt.is_tracked && !pt.is_color_only;
+            const out = tickable && !!activeLine.excludedPartIds?.includes(pt.id);
             return (
-              <button key={pt.id} onClick={(e) => handlePartClick(e, pt, index)} aria-label={`${pt.name}, ${filamentNameFor(activeLine, pt)}`}
-                style={{ all: "unset", cursor: "pointer", display: "flex", flexDirection: "column", alignItems: "center", gap: 4 }}>
-                <div style={{ width: PART_THUMB + 8, height: PART_THUMB + 8, borderRadius: 8, background: `${hex}59`, boxSizing: "border-box",
-                  border: sel ? "3px solid #0a84ff" : `2px solid ${hex}`, display: "flex", alignItems: "center", justifyContent: "center" }}>
+              <button key={pt.id} onClick={(e) => handlePartClick(e, pt, index)} aria-label={`${pt.name}, ${filamentNameFor(activeLine, pt)}${out ? ", not in this order" : ""}`}
+                style={{ all: "unset", cursor: "pointer", display: "flex", flexDirection: "column", alignItems: "center", gap: 4, opacity: out ? 0.45 : 1 }}>
+                <div style={{ position: "relative", width: PART_THUMB + 8, height: PART_THUMB + 8, borderRadius: 8, background: out ? "rgba(255,255,255,0.05)" : `${hex}59`, boxSizing: "border-box",
+                  border: sel ? "3px solid #0a84ff" : out ? "2px dashed rgba(255,255,255,0.25)" : `2px solid ${hex}`, display: "flex", alignItems: "center", justifyContent: "center" }}>
                   <PartThumb partName={pt.name} colorHex={hex} size={PART_THUMB} productId={activeLine.product.id} />
+                  {tickable && (
+                    <span role="checkbox" aria-checked={!out} aria-label={`Include ${pt.name} in this order`} tabIndex={0} data-fp-part-tick={pt.id}
+                      title={out ? "Not in this order. Click to include it." : "In this order. Click to leave it out."}
+                      onClick={(e) => { e.stopPropagation(); togglePart(pt.id); }}
+                      onKeyDown={(e) => { if (e.key === " " || e.key === "Enter") { e.preventDefault(); e.stopPropagation(); togglePart(pt.id); } }}
+                      style={{ position: "absolute", top: 3, right: 3, width: 18, height: 18, borderRadius: "50%", boxSizing: "border-box",
+                        display: "flex", alignItems: "center", justifyContent: "center", fontSize: 11, fontWeight: 800, lineHeight: 1,
+                        background: out ? "rgba(20,20,24,0.75)" : "#30d158", color: "#fff", border: out ? "1.5px solid rgba(255,255,255,0.7)" : "1.5px solid #fff" }}>
+                      {out ? "" : "✓"}
+                    </span>
+                  )}
                 </div>
                 <div style={{ fontSize: 10.5, fontWeight: 600, textAlign: "center", width: PART_THUMB + 12, overflow: "hidden", display: "-webkit-box", WebkitLineClamp: 2, WebkitBoxOrient: "vertical" }}>{pt.name}</div>
                 <div style={{ fontSize: 9, color: secondary, whiteSpace: "nowrap", overflow: "hidden", textOverflow: "ellipsis", maxWidth: PART_THUMB + 12 }}>{filamentNameFor(activeLine, pt)}</div>
@@ -917,7 +1031,7 @@ export const NewOrderSheet: React.FC<{
               <OrderViewport3D
                 key={`${camKey(activeLine)}${viewWaitsForSaved ? ":loading" : ""}`}
                 ref={orderViewportRef}
-                product={product}
+                product={shownProduct ?? product}
                 filaments={filaments}
                 partColors={colorsFor(activeLine)}
                 selectedPartIds={[...selectedPartIds]}
@@ -927,13 +1041,13 @@ export const NewOrderSheet: React.FC<{
                 }}
                 initialCamera={lineCamerasRef.current[camKey(activeLine)] ?? savedCamera ?? null}
                 onCameraChange={(cam) => { lineCamerasRef.current[camKey(activeLine)] = cam; }}
-                inscription={showInscription ? activeLine.customText : undefined}
+                inscription={showInscription && !inscriptionPartOut ? activeLine.customText : undefined}
                 paint={paintSourceFor(activeLine)}
                 onPaintChange={(paint) => updateActive((l) => ({ ...l, paint }))}
                 paintColors={paintColors}
                 fallback={
                   <ProductCompositeThumb productIdOrName={product.id} parts={compositeFor(activeLine)} size={Math.max(430, previewBox - 10)} liveTint
-                    inscriptionText={showInscription ? activeLine.customText : null} />
+                    inscriptionText={showInscription && !inscriptionPartOut ? activeLine.customText : null} />
                 }
               />
             </div>

@@ -87,6 +87,9 @@ export interface OrderLine {
   /** Website order line's customer view angle (store_orders.lines[].view_camera, shop
    *  viewer space: Z-up, mm). Absent for manual orders and 2D-only products. */
   view_camera?: StoreViewCamera | null;
+  /** Catalog part ids this line includes (order_lines.included_part_ids_json). Absent or
+   *  null = all of the product's Prints parts. */
+  included_part_ids?: string[] | null;
   units: PartUnit[];
 }
 
