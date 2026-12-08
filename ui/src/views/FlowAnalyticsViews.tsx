@@ -3,7 +3,8 @@ import { usePersistentState } from "../usePersistentState";
 import { Order, OrderLine, PartUnit, Product, ShopSnapshot, TransitionEvent } from "../types";
 import { PartThumbnail3D, ProductCompositeThumbnail3D } from "../components/PartThumbnail3D";
 import { StatusLegendHeader, statusStepFor, unitMatchesStep } from "./OrdersAndonViews";
-import { getProcessSteps, useShopSettings } from "../settingsStore";
+import { getProcessSteps, stepLabel, useShopSettings } from "../settingsStore";
+import { finishedBadge, isOrderFinished, pictureOnlyFor } from "../orderClosed";
 import { localTime } from "../uiFeedback";
 import { LazyMount } from "../components/LazyMount";
 import { isThumbnailOnlyPart } from "../partThumbnails";
@@ -323,6 +324,10 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ orders, products, onSe
   const [search, setSearch] = useState("");
   const [shown, setShown] = useState(HISTORY_PAGE);
   const productById = useMemo(() => new Map<string, Product>(products.map((p) => [p.id, p])), [products]);
+  // The same "every part finished" rule as the History sidebar badge (picture-only parts skipped).
+  const pictureOnly = useMemo(() => pictureOnlyFor(productById), [productById]);
+  useShopSettings(); // the last step's name can be renamed in Settings
+  const closedName = stepLabel("Ready");
 
   // Printed units per order, worked out once and reused for the filter and the color chips.
   const trackedByOrder = useMemo(() => {
@@ -337,9 +342,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ orders, products, onSe
     const q = search.trim().toLowerCase();
     return orders
       .filter((o) => {
-        const trackedUnits = trackedByOrder.get(o.id) || [];
-        const done = o.overall_state === "Shipped" || o.overall_state === "Ready" || (trackedUnits.length > 0 && trackedUnits.every((u) => u.state === "Ready" || u.state === "Shipped"));
-        if (!done) return false;
+        if (!isOrderFinished(o, pictureOnly)) return false;
         if (!q) return true;
         const tracking = ((o as Order & { tracking_number?: string | null }).tracking_number || "").toLowerCase();
         return (
@@ -350,7 +353,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ orders, products, onSe
         );
       })
       .sort((a, b) => b.created_at.localeCompare(a.created_at));
-  }, [orders, search, trackedByOrder]);
+  }, [orders, search, pictureOnly]);
   const visibleOrders = completedOrders.slice(0, shown);
 
   const renderComposite = (ord: Order, line?: OrderLine) => {
@@ -416,7 +419,7 @@ export const HistoryView: React.FC<HistoryViewProps> = ({ orders, products, onSe
                 <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                   <span style={{ fontSize: 15, fontWeight: 800 }}>{o.customer_name}</span>
                   <span style={{ fontSize: 12, color: "rgba(235,235,245,0.55)", fontWeight: 600 }}>{o.order_code}</span>
-                  <span className="fp-badge fp-badge-purple">{o.overall_state}</span>
+                  <span className="fp-badge fp-badge-purple">{finishedBadge(o, closedName, pictureOnly) ?? closedName}</span>
                 </div>
                 <div style={{ fontSize: 13, fontWeight: 700, color: "#e2e8f0", marginTop: 3 }}>
                   {o.lines.map((l) => `${l.product_name} ×${l.quantity}`).join(" · ")}

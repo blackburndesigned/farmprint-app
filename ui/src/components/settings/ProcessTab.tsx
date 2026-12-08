@@ -39,7 +39,7 @@ export const ProcessTab: React.FC<{ settings: ShopSettings; patch: Setter }> = (
     <>
       <Section
         title="Pipeline"
-        footer="These steps appear on ANDON boards and in status pickers. Built-in steps keep order data compatibility. Closed is always the last step and cannot be removed — marking an order Closed moves it to History."
+        footer="These steps appear on ANDON boards and in status pickers. Built-in steps keep order data compatibility. The last step (named Closed unless you rename it) is always last and cannot be removed. An order whose parts are all in it, or shipped, also shows in History."
       >
         {steps.map((step, i) => {
           const isEnd = step.id === lastId;

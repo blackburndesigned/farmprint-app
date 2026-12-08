@@ -135,7 +135,7 @@ export const ShopOrderCard: React.FC<{
           [
             { id: "details", label: "Open Order Details" },
             { id: "stage", label: "Stage & Print Queued Parts" },
-            { id: "processed", label: "Mark Processed…" },
+            { id: "processed", label: `Mark ${stepLabel("Ready")}…` },
             {
               id: "kitting",
               label: selected && selectedCount > 1 ? `Print Kitting Cards for ${selectedCount} Selected Orders` : "Print Kitting Card",
