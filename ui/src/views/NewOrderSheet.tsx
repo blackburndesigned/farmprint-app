@@ -35,6 +35,7 @@ import {
   linePriceCents,
   priceTextCents,
   printsParts,
+  draftCompositeParts,
   productForLine,
   toggleExcluded,
   typedPriceToSend,
@@ -702,11 +703,9 @@ export const NewOrderSheet: React.FC<{
     </label>
   );
 
-  const compositeFor = (l: DraftLine) =>
-    previewCompositeParts(productForLine(l.product, l.excludedPartIds), "preview", filaments).map((cp) => {
-      const pt = l.product.parts.find((p) => (cp.partId ? p.id === cp.partId : p.name === cp.partName));
-      return pt ? { ...cp, colorHex: hexFor(l, pt) } : cp;
-    });
+  // Every product part, in the draft's colors; unticked parts are marked omitted so their
+  // catalog layers are not drawn (removing them from the list drew them in default colors).
+  const compositeFor = (l: DraftLine) => draftCompositeParts(l.product, l.excludedPartIds, (pt) => hexFor(l, pt));
 
   const productPicker = (
     <div style={{ display: "flex", flexDirection: "column", minHeight: 0, flex: 1 }}>

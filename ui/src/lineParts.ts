@@ -219,3 +219,20 @@ export function lineCompositeParts(
       };
     });
 }
+
+/**
+ * `lineCompositeParts` for a New Order / Edit Order draft line, which has no units yet: the
+ * draft's unticked parts (`excludedPartIds`) are omitted, and each part's color comes from
+ * `colorOf` (the draft's chosen filament). Same rules as a saved line's card.
+ */
+export function draftCompositeParts(
+  product: Product,
+  excluded: readonly string[] | undefined,
+  colorOf: (part: CatalogPart) => string
+): LineCompositePart[] {
+  const included = includedPartIds(product, excluded);
+  return lineCompositeParts(product, { included_part_ids: included, units: [] }).map((cp) => {
+    const pt = product.parts.find((p) => p.id === cp.partId);
+    return pt ? { ...cp, colorHex: colorOf(pt) } : cp;
+  });
+}

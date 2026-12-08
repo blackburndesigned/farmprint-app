@@ -1,6 +1,6 @@
 // Order-line composite thumbnails: which product parts are drawn, in which color, and which
 // are left out (partial lines) or stage-hidden (ANDON).
-import { lineCompositeParts, registerLineCatalog, catalogProductById } from "../../src/lineParts";
+import { draftCompositeParts, lineCompositeParts, registerLineCatalog, catalogProductById } from "../../src/lineParts";
 import type { FilamentSwatch, OrderLine, PartUnit, Product } from "../../src/types";
 import { check, done } from "./check";
 
@@ -62,5 +62,15 @@ check(noProd.length === 1 && noProd[0].partId === "tray" && noProd[0].colorHex =
 registerLineCatalog([product], filaments);
 check(catalogProductById("p1") === product, "registered catalog product found by id");
 check(catalogProductById("nope") === undefined, "unknown product id gives undefined");
+
+// New Order / Edit Order draft: unticked parts omitted, draft colors used.
+const draftColors: Record<string, string> = { tray: "#F08A24", dividers: "#F1EDE4", trim: "#2B2B2E" };
+const draftFull = draftCompositeParts(product, [], (pt) => draftColors[pt.id]);
+check(draftFull.every((p) => p.visible && !p.omitted), "draft, all ticked: nothing omitted");
+check(draftFull.map((p) => p.colorHex).join(",") === "#F08A24,#F1EDE4,#2B2B2E", "draft: colors from the draft");
+const draftPartial = draftCompositeParts(product, ["dividers"], (pt) => draftColors[pt.id]);
+check(draftPartial.find((p) => p.partId === "dividers")!.omitted === true, "draft, dividers unticked: dividers omitted");
+check(!draftPartial.find((p) => p.partId === "tray")!.omitted && draftPartial.find((p) => p.partId === "tray")!.colorHex === "#F08A24", "draft partial: tray shown in the draft color");
+check(!draftPartial.find((p) => p.partId === "trim")!.omitted, "draft partial: color-only part kept");
 
 done();
