@@ -1439,6 +1439,16 @@ impl ShopLedger {
     }
 
     pub fn create_order(&mut self, input: CreateOrderInput) -> CoreResult<ShopSnapshot> {
+        self.create_order_with(input, line_parts::LineOptions::default())
+    }
+
+    /// `create_order` with the line's included parts (and, later, its price).
+    pub fn create_order_with(
+        &mut self,
+        input: CreateOrderInput,
+        opts: line_parts::LineOptions,
+    ) -> CoreResult<ShopSnapshot> {
+        line_parts::check_not_empty(opts.included_part_ids.as_deref())?;
         let now = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
         let oid = format!(
             "ord-{}",
@@ -1487,23 +1497,24 @@ impl ShopLedger {
             params![oid, code, input.customer_name, input.customer_email, if input.is_rush { 1 } else { 0 }, now, shipping_charged_cents, shipping_cost_cents],
         )?;
 
-        let mut part_stmt = self.conn.prepare(
-            "SELECT id, name, default_filament_id FROM catalog_parts WHERE product_id = ?1 AND is_tracked = 1 AND is_color_only = 0 ORDER BY sort_order",
-        )?;
-        let parts: Vec<(String, String, String)> = part_stmt
-            .query_map(params![resolved_pid], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+        let all_parts = line_parts::prints_parts(&self.conn, &resolved_pid)?;
+        let all_ids: Vec<&str> = all_parts.iter().map(|p| p.id.as_str()).collect();
+        let included = line_parts::normalize_included(&all_ids, opts.included_part_ids.as_deref());
+        let included_json = line_parts::included_json(included.as_deref());
+        let parts: Vec<(String, String, String)> =
+            line_parts::line_unit_parts(&all_parts, |p| p.id.as_str(), included.as_deref())
+                .into_iter()
+                .map(|p| (p.id.clone(), p.name.clone(), p.default_filament_id.clone()))
+                .collect();
 
         let qty = input.quantity.max(1);
         for copy_idx in 1..=qty {
             let lid = format!("line-{}-{}", oid, copy_idx);
             let item_label = format!("{} #{}", prod_name, copy_idx);
             self.conn.execute(
-                "INSERT INTO order_lines (id, order_id, product_id, item_label, quantity, unit_price_cents, custom_text)
-                 VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6)",
-                params![lid, oid, resolved_pid, item_label, price_cents, input.custom_text],
+                "INSERT INTO order_lines (id, order_id, product_id, item_label, quantity, unit_price_cents, custom_text, included_part_ids_json)
+                 VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, ?7)",
+                params![lid, oid, resolved_pid, item_label, price_cents, input.custom_text, included_json],
             )?;
             for (partid, part_name, fid) in &parts {
                 let uid = format!("unit-{}-{}-{}", oid, copy_idx, partid);
@@ -2897,15 +2908,15 @@ impl ShopLedger {
         }
         if let Some(new_qty) = quantity {
             let new_qty = new_qty.max(1);
-            let row: Option<(String, String, i64)> = self
+            let row: Option<(String, String, i64, Option<String>)> = self
                 .conn
                 .query_row(
-                    "SELECT order_id, product_id, quantity FROM order_lines WHERE id = ?1",
+                    "SELECT order_id, product_id, quantity, included_part_ids_json FROM order_lines WHERE id = ?1",
                     params![line_id],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
                 .optional()?;
-            if let Some((order_id, product_id, old_qty)) = row {
+            if let Some((order_id, product_id, old_qty, included_raw)) = row {
                 self.conn.execute(
                     "UPDATE order_lines SET quantity = ?1 WHERE id = ?2",
                     params![new_qty, line_id],
@@ -2918,12 +2929,17 @@ impl ShopLedger {
                 } else if new_qty > old_qty {
                     let now = Utc::now().to_rfc3339();
                     Self::reopen_if_finished_tx(&self.conn, &order_id, &now)?;
-                    let mut stmt = self.conn.prepare(
-                        "SELECT id, default_filament_id FROM catalog_parts WHERE product_id = ?1 AND is_tracked = 1 AND is_color_only = 0 ORDER BY sort_order",
-                    )?;
-                    let parts: Vec<(String, String)> = stmt
-                        .query_map(params![product_id], |r| Ok((r.get(0)?, r.get(1)?)))?
-                        .collect::<Result<Vec<_>, _>>()?;
+                    // New copies get only the parts this line includes.
+                    let included = line_parts::parse_included_json(included_raw.as_deref());
+                    let all_parts = line_parts::prints_parts(&self.conn, &product_id)?;
+                    let parts: Vec<(String, String)> = line_parts::line_unit_parts(
+                        &all_parts,
+                        |p| p.id.as_str(),
+                        included.as_deref(),
+                    )
+                    .into_iter()
+                    .map(|p| (p.id.clone(), p.default_filament_id.clone()))
+                    .collect();
                     for idx in (old_qty + 1)..=new_qty {
                         for (part_id, fil_id) in &parts {
                             let uid =
@@ -2949,6 +2965,27 @@ impl ShopLedger {
         custom_text: Option<String>,
         filament_overrides: Option<HashMap<String, String>>,
     ) -> CoreResult<ShopSnapshot> {
+        self.add_order_line_with(
+            order_id,
+            product_id,
+            quantity,
+            custom_text,
+            filament_overrides,
+            line_parts::LineOptions::default(),
+        )
+    }
+
+    /// `add_order_line` with the line's included parts (and, later, its price).
+    pub fn add_order_line_with(
+        &mut self,
+        order_id: &str,
+        product_id: &str,
+        quantity: i64,
+        custom_text: Option<String>,
+        filament_overrides: Option<HashMap<String, String>>,
+        opts: line_parts::LineOptions,
+    ) -> CoreResult<ShopSnapshot> {
+        line_parts::check_not_empty(opts.included_part_ids.as_deref())?;
         let qty = quantity.max(1);
         let now = Utc::now().to_rfc3339();
         let (prod_name, price_cents): (String, i64) = self
@@ -2960,19 +2997,21 @@ impl ShopLedger {
             )
             .unwrap_or_else(|_| ("Catalog Item".to_string(), 1000));
         let line_id = format!("line-{}", Uuid::new_v4().simple());
+        let all_parts = line_parts::prints_parts(&self.conn, product_id)?;
+        let all_ids: Vec<&str> = all_parts.iter().map(|p| p.id.as_str()).collect();
+        let included = line_parts::normalize_included(&all_ids, opts.included_part_ids.as_deref());
         Self::reopen_if_finished_tx(&self.conn, order_id, &now)?;
         self.conn.execute(
-            "INSERT INTO order_lines (id, order_id, product_id, item_label, quantity, unit_price_cents, custom_text)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![line_id, order_id, product_id, prod_name, qty, price_cents, custom_text],
+            "INSERT INTO order_lines (id, order_id, product_id, item_label, quantity, unit_price_cents, custom_text, included_part_ids_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![line_id, order_id, product_id, prod_name, qty, price_cents, custom_text, line_parts::included_json(included.as_deref())],
         )?;
         let overrides = filament_overrides.unwrap_or_default();
-        let mut stmt = self.conn.prepare(
-            "SELECT id, default_filament_id FROM catalog_parts WHERE product_id = ?1 AND is_tracked = 1 AND is_color_only = 0 ORDER BY sort_order",
-        )?;
-        let parts: Vec<(String, String)> = stmt
-            .query_map(params![product_id], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
+        let parts: Vec<(String, String)> =
+            line_parts::line_unit_parts(&all_parts, |p| p.id.as_str(), included.as_deref())
+                .into_iter()
+                .map(|p| (p.id.clone(), p.default_filament_id.clone()))
+                .collect();
         for idx in 1..=qty {
             for (part_id, default_fil) in &parts {
                 let fil_id = overrides

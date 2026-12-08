@@ -1276,6 +1276,28 @@ fn remove_authored_catalog_files(state: &AppState, product_id: &str) {
 /// Runs one UI command. When the UI sends `known_order_hashes` ({order id: order_hash})
 /// with a command that returns the shop snapshot, orders it already has unchanged are left
 /// out of the reply (`delta: true` + `order_ids`), so a click no longer ships every order.
+/// A new line's included parts (and price), read from `input.*` or the top level, in
+/// snake_case or camelCase. Missing or unreadable values mean "all parts".
+fn line_options(args: &Value) -> fp_core::line_parts::LineOptions {
+    let pick = |snake: &str, camel: &str| -> Option<Value> {
+        let input = args.get("input");
+        [
+            input.and_then(|i| i.get(snake)),
+            input.and_then(|i| i.get(camel)),
+            args.get(snake),
+            args.get(camel),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|v| !v.is_null())
+        .cloned()
+    };
+    fp_core::line_parts::LineOptions {
+        included_part_ids: pick("included_part_ids", "includedPartIds")
+            .and_then(|v| serde_json::from_value(v).ok()),
+    }
+}
+
 pub fn dispatch_invoke(state: &AppState, cmd: &str, mut args: Value) -> Result<Value, String> {
     if let Some(err) = &state.open_error {
         return Err(format!("The shop file could not be opened: {err}"));
@@ -1609,6 +1631,7 @@ fn dispatch_invoke_inner(state: &AppState, cmd: &str, args: Value) -> Result<Val
         }
         "create_manual_order" | "create_order" => {
             let mut ledger = state.ledger.lock().map_err(|e| e.to_string())?;
+            let opts = line_options(&args);
             let resolved_input = if let Some(inp_val) = args.get("input") {
                 serde_json::from_value::<CreateOrderInput>(inp_val.clone())
                     .map_err(|e| e.to_string())?
@@ -1657,7 +1680,7 @@ fn dispatch_invoke_inner(state: &AppState, cmd: &str, args: Value) -> Result<Val
                 }
             };
             let snap = ledger
-                .create_order(resolved_input)
+                .create_order_with(resolved_input, opts)
                 .map_err(|e| e.to_string())?;
             serde_json::to_value(snap).map_err(|e| e.to_string())
         }
@@ -1827,14 +1850,16 @@ fn dispatch_invoke_inner(state: &AppState, cmd: &str, args: Value) -> Result<Val
                 .get("filament_overrides")
                 .or_else(|| args.get("filamentOverrides"))
                 .and_then(|v| serde_json::from_value(v.clone()).ok());
+            let opts = line_options(&args);
             let mut ledger = state.ledger.lock().map_err(|e| e.to_string())?;
             let snap = ledger
-                .add_order_line(
+                .add_order_line_with(
                     order_id,
                     product_id,
                     quantity,
                     custom_text,
                     filament_overrides,
+                    opts,
                 )
                 .map_err(|e| e.to_string())?;
             serde_json::to_value(snap).map_err(|e| e.to_string())
