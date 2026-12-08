@@ -21,6 +21,7 @@ import { cameraFromJson } from "./components/orderModelCache";
 import { OrderRePoseModal, renderOrderThumbnail } from "./lazy3D";
 import { useOutlinedSrc } from "./thumbnailOutline";
 import { fitBox } from "./partThumbnails";
+import { productForOrderLine } from "./lineParts";
 
 export type OrderThumbSource = "new_order" | "re_pose" | "website" | "recolor";
 
@@ -259,7 +260,7 @@ export function useOrderThumbAutoRender(orders: Order[], productById: Map<string
           const product = productById.get(line.product_id);
           if (!product) continue;
           const saved = map.get(line.id) ?? null;
-          if (saved ? thumbColorsStale(saved, line) : isWebsiteOrder(order)) autoRender(order, line, product, filaments, saved);
+          if (saved ? thumbColorsStale(saved, line) : isWebsiteOrder(order)) autoRender(order, line, productForOrderLine(product, line), filaments, saved);
         }
       }
     })();
