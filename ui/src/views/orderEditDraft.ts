@@ -5,6 +5,7 @@
  */
 import type { FilamentSwatch, Order, OrderLine, Product } from "../types";
 import type { LinePaint } from "../orderPaint";
+import { dollars, excludedFromLine, includedPartIds, isPartial, typedPriceToSend } from "../lineParts";
 
 /** Same rule as fp-core `unit_started`: a unit that left the queue keeps its state. */
 export const unitStarted = (state: string) => state !== "Queued";
@@ -29,6 +30,12 @@ export interface OrderDraftLine {
    * its saved paint. Pictures only: never part of the order edit sent to the backend.
    */
   paint?: LinePaint;
+  /** Prints part ids left out of this line (unticked). Absent or empty = all parts. */
+  excludedPartIds?: string[];
+  /** What the line was loaded with (Edit Order), to tell whether the parts changed. */
+  initialExcluded?: string[];
+  /** Typed line price in dollars, for a partial line of a Fixed-price product. */
+  linePriceText?: string;
 }
 
 export const draftQty = (l: { quantityText: string }) => Math.max(1, parseInt(l.quantityText, 10) || 1);
@@ -71,6 +78,7 @@ export function draftLinesFromOrder(order: Order, products: Product[], filaments
       const unitHex = line.units.find((u) => u.part_id === pt.id && u.filament_id === fil)?.filament_hex;
       previewHex[pt.id] = hexOf.get(fil) || unitHex || "#8E8E93";
     }
+    const excludedPartIds = excludedFromLine(product, line);
     return {
       id: `line:${line.id}`,
       lineId: line.id,
@@ -80,6 +88,10 @@ export function draftLinesFromOrder(order: Order, products: Product[], filaments
       previewHex,
       customText: line.custom_text || "",
       initialFilaments: { ...partFilaments },
+      excludedPartIds,
+      initialExcluded: [...excludedPartIds],
+      // A partial line shows its own price in the Line price field.
+      linePriceText: isPartial(product, excludedPartIds) ? dollars(line.unit_price_cents).slice(1) : undefined,
     };
   });
 }
@@ -138,9 +150,19 @@ export function orderEditPayload(
         quantity: draftQty(l),
         custom_text: l.customText.trim() || null,
         part_filaments,
+        included_part_ids: includedPartIds(l.product, l.excludedPartIds),
+        unit_price_cents: typedPriceToSend(l.product, l.excludedPartIds, l.linePriceText),
       };
     }),
   };
+}
+
+/** True when the user ticked or unticked parts on a loaded line (or it is a new line). */
+export function partsChanged(l: Pick<OrderDraftLine, "lineId" | "excludedPartIds" | "initialExcluded">): boolean {
+  if (!l.lineId) return !!l.excludedPartIds?.length;
+  const a = [...(l.excludedPartIds ?? [])].sort().join(",");
+  const b = [...(l.initialExcluded ?? [])].sort().join(",");
+  return a !== b;
 }
 
 /** Units of a loaded line that already started, per part id. */
