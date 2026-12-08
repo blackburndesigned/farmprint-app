@@ -25,6 +25,21 @@ pub enum PartUnitState {
     Shipped,
 }
 
+/// A part that is finished: in the last process step (stored as `Ready`, shown under the
+/// shop's own name for it, "Closed" by default), the legacy `Processed` / `Packed`, or
+/// `Shipped` / the legacy `Closed`. Moving a part out of these reopens its order.
+pub fn is_finished_state(state: &str) -> bool {
+    matches!(
+        state,
+        "Ready" | "Processed" | "Packed" | "Shipped" | "Closed"
+    )
+}
+
+/// A part that has left the shop: `Shipped`, or the legacy `Closed` (old data).
+pub fn is_shipped_state(state: &str) -> bool {
+    matches!(state, "Shipped" | "Closed")
+}
+
 impl PartUnitState {
     /// Parses a stored or legacy state label; anything unknown reads as `Queued`.
     pub fn from_label(s: &str) -> Self {

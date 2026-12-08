@@ -802,8 +802,9 @@ impl ShopLedger {
                     params![now, order_id],
                 )?;
             }
-            // Reopening (a unit leaves Closed) clears the order's ship fields.
-            if from_state == "Closed" && effective_state != "Closed" {
+            // Reopening (a part leaves the last step or Shipped) clears the order's
+            // tracking and ship fields.
+            if is_finished_state(&from_state) && !is_finished_state(&effective_state) {
                 Self::clear_ship_fields_tx(&tx, &order_id, &now)?;
             }
 
@@ -1121,7 +1122,7 @@ impl ShopLedger {
                 "UPDATE orders SET updated_at = ?1 WHERE id = ?2",
                 params![now, order_id],
             )?;
-            if cur_state == "Closed" && from_state != "Closed" {
+            if is_finished_state(&cur_state) && !is_finished_state(&from_state) {
                 Self::clear_ship_fields_tx(&tx, &order_id, &now)?;
             }
             let printer_name: Option<String> = match &printer {
@@ -2045,7 +2046,8 @@ impl ShopLedger {
     }
 
     /// How many open part units, product part defaults and overstock rows still use a
-    /// filament. Shipped/closed history is not counted (it keeps its recorded color).
+    /// filament. Finished parts (last step, Shipped, legacy Closed) are not counted: they
+    /// keep their recorded color.
     pub fn filament_usage(&self, filament_id: &str) -> CoreResult<FilamentUsage> {
         let count = |sql: &str| -> CoreResult<i64> {
             Ok(self
@@ -2054,7 +2056,7 @@ impl ShopLedger {
         };
         Ok(FilamentUsage {
             open_units: count(
-                "SELECT COUNT(*) FROM part_units WHERE filament_id = ?1 AND state NOT IN ('Shipped','Closed')",
+                "SELECT COUNT(*) FROM part_units WHERE filament_id = ?1 AND state NOT IN ('Ready','Processed','Packed','Shipped','Closed')",
             )?,
             part_defaults: count("SELECT COUNT(*) FROM catalog_parts WHERE default_filament_id = ?1")?,
             overstock_rows: count("SELECT COUNT(*) FROM overstock WHERE filament_id = ?1 AND quantity > 0")?,
@@ -2160,6 +2162,23 @@ impl ShopLedger {
             "UPDATE orders SET ship_status = NULL, packed_at = NULL, shipped_at = NULL, tracking_number = NULL, box_preset_id = NULL, updated_at = ?1 WHERE id = ?2",
             params![now, order_id],
         )?;
+        Ok(())
+    }
+
+    /// Adding parts to an order whose parts are all finished (last step, Shipped) reopens
+    /// it, so its tracking and ship fields are cleared. Call before the new parts go in.
+    pub(crate) fn reopen_if_finished_tx(
+        conn: &Connection,
+        order_id: &str,
+        now: &str,
+    ) -> CoreResult<()> {
+        let mut stmt = conn.prepare("SELECT state FROM part_units WHERE order_id = ?1")?;
+        let states = stmt
+            .query_map(params![order_id], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        if !states.is_empty() && states.iter().all(|s| is_finished_state(s)) {
+            Self::clear_ship_fields_tx(conn, order_id, now)?;
+        }
         Ok(())
     }
 
@@ -2884,6 +2903,7 @@ impl ShopLedger {
                     )?;
                 } else if new_qty > old_qty {
                     let now = Utc::now().to_rfc3339();
+                    Self::reopen_if_finished_tx(&self.conn, &order_id, &now)?;
                     let mut stmt = self.conn.prepare(
                         "SELECT id, default_filament_id FROM catalog_parts WHERE product_id = ?1 AND is_tracked = 1 AND is_color_only = 0 ORDER BY sort_order",
                     )?;
@@ -2926,6 +2946,7 @@ impl ShopLedger {
             )
             .unwrap_or_else(|_| ("Catalog Item".to_string(), 1000));
         let line_id = format!("line-{}", Uuid::new_v4().simple());
+        Self::reopen_if_finished_tx(&self.conn, order_id, &now)?;
         self.conn.execute(
             "INSERT INTO order_lines (id, order_id, product_id, item_label, quantity, unit_price_cents, custom_text)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -3370,6 +3391,184 @@ mod tests {
         assert_eq!(o.shipping_cost_cents, 0);
     }
 
+    fn demo_order_unit_ids(l: &ShopLedger) -> Vec<String> {
+        l.snapshot()
+            .unwrap()
+            .orders
+            .into_iter()
+            .find(|o| o.id == "ord-demo-1")
+            .unwrap()
+            .lines
+            .into_iter()
+            .flat_map(|ln| ln.units)
+            .map(|u| u.id)
+            .collect()
+    }
+
+    fn ship_fields_of(l: &ShopLedger, order_id: &str) -> OrderShipFields {
+        l.snapshot()
+            .unwrap()
+            .orders
+            .into_iter()
+            .find(|o| o.id == order_id)
+            .unwrap()
+            .ship
+    }
+
+    fn with_tracking() -> OrderShipFields {
+        OrderShipFields {
+            ship_status: Some(ShipStatus::Shipped),
+            packed_at: Some("2026-01-02T00:00:00Z".into()),
+            shipped_at: Some("2026-01-03T00:00:00Z".into()),
+            tracking_number: Some("TRK-1".into()),
+            box_preset_id: Some("box-x".into()),
+        }
+    }
+
+    #[test]
+    fn leaving_the_last_step_or_shipped_clears_tracking_and_ship_fields() {
+        let mut l = ShopLedger::open_in_memory().unwrap();
+        let ids = demo_order_unit_ids(&l);
+        assert!(ids.len() >= 2);
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let one = [refs[0]];
+
+        // Closing (into the last step) and shipping keep the fields.
+        l.set_order_ship_fields("ord-demo-1", with_tracking())
+            .unwrap();
+        l.transition_units(tr(&refs, "Ready", None, None)).unwrap();
+        assert_eq!(ship_fields_of(&l, "ord-demo-1"), with_tracking());
+        l.transition_units(tr(&refs, "Shipped", None, None))
+            .unwrap();
+        assert_eq!(ship_fields_of(&l, "ord-demo-1"), with_tracking());
+
+        // One part back from Shipped (to the last step) is still finished: kept.
+        l.transition_units(tr(&one, "Ready", None, None)).unwrap();
+        assert_eq!(ship_fields_of(&l, "ord-demo-1"), with_tracking());
+        // One part back from Shipped to work in progress: cleared.
+        l.transition_units(tr(&[refs[1]], "Printing", None, None))
+            .unwrap();
+        assert_eq!(ship_fields_of(&l, "ord-demo-1"), OrderShipFields::default());
+
+        // A part leaving the last step (not Shipped) clears them too.
+        l.transition_units(tr(&refs, "Ready", None, None)).unwrap();
+        l.set_order_ship_fields("ord-demo-1", with_tracking())
+            .unwrap();
+        l.transition_units(tr(&one, "Post-Processing", None, None))
+            .unwrap();
+        assert_eq!(ship_fields_of(&l, "ord-demo-1"), OrderShipFields::default());
+    }
+
+    #[test]
+    fn undo_out_of_the_last_step_clears_tracking() {
+        let mut l = ShopLedger::open_in_memory().unwrap();
+        let ids = demo_order_unit_ids(&l);
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        l.transition_units(tr(&refs, "Printed", None, None))
+            .unwrap();
+        let snap = l.transition_units(tr(&refs, "Ready", None, None)).unwrap();
+        l.set_order_ship_fields("ord-demo-1", with_tracking())
+            .unwrap();
+        let ev = snap
+            .flow_events
+            .iter()
+            .find(|e| e.can_undo)
+            .unwrap()
+            .clone();
+        l.undo_flow_event(&ev.id, "Test").unwrap();
+        assert_eq!(ship_fields_of(&l, "ord-demo-1"), OrderShipFields::default());
+
+        // Undoing a ship (Ready -> Shipped) lands back in the last step: still finished, kept.
+        l.transition_units(tr(&refs, "Ready", None, None)).unwrap();
+        l.set_order_ship_fields("ord-demo-1", with_tracking())
+            .unwrap();
+        let snap = l
+            .transition_units(tr(&refs, "Shipped", None, None))
+            .unwrap();
+        let ev = snap
+            .flow_events
+            .iter()
+            .find(|e| e.can_undo)
+            .unwrap()
+            .clone();
+        l.undo_flow_event(&ev.id, "Test").unwrap();
+        assert_eq!(ship_fields_of(&l, "ord-demo-1"), with_tracking());
+    }
+
+    #[test]
+    fn adding_a_line_or_quantity_to_a_closed_order_clears_tracking() {
+        let mut l = ShopLedger::open_in_memory().unwrap();
+        let ids = demo_order_unit_ids(&l);
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        l.transition_units(tr(&refs, "Shipped", None, None))
+            .unwrap();
+        l.set_order_ship_fields("ord-demo-1", with_tracking())
+            .unwrap();
+        // Editing the quantity down or leaving it alone doesn't reopen anything.
+        l.update_order_line("line-demo-1", Some(1), None).unwrap();
+        assert_eq!(ship_fields_of(&l, "ord-demo-1"), with_tracking());
+        l.update_order_line("line-demo-1", Some(2), None).unwrap();
+        assert_eq!(ship_fields_of(&l, "ord-demo-1"), OrderShipFields::default());
+
+        // A new line on a closed order does the same; an unfinished order is untouched.
+        let mut l = ShopLedger::open_in_memory().unwrap();
+        l.set_order_ship_fields("ord-demo-1", with_tracking())
+            .unwrap();
+        l.add_order_line("ord-demo-1", "prod-demo-widget", 1, None, None)
+            .unwrap();
+        assert_eq!(
+            ship_fields_of(&l, "ord-demo-1"),
+            with_tracking(),
+            "not closed, so nothing to reopen"
+        );
+        let ids = demo_order_unit_ids(&l);
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        l.transition_units(tr(&refs, "Ready", None, None)).unwrap();
+        l.add_order_line("ord-demo-1", "prod-demo-widget", 1, None, None)
+            .unwrap();
+        assert_eq!(ship_fields_of(&l, "ord-demo-1"), OrderShipFields::default());
+    }
+
+    #[test]
+    fn a_color_used_only_by_finished_parts_can_be_deleted() {
+        let mut l = ShopLedger::open_in_memory().unwrap();
+        let ids = demo_order_unit_ids(&l);
+        let fil = unit(&l, &ids[0]).unwrap().filament_id;
+        let mine: Vec<String> = l
+            .snapshot()
+            .unwrap()
+            .orders
+            .into_iter()
+            .flat_map(|o| o.lines.into_iter().flat_map(|ln| ln.units))
+            .filter(|u| u.filament_id == fil)
+            .map(|u| u.id)
+            .collect();
+        assert!(!mine.is_empty());
+        assert!(l.filament_usage(&fil).unwrap().open_units > 0);
+        let refs: Vec<&str> = mine.iter().map(String::as_str).collect();
+        l.transition_units(tr(&refs, "Ready", None, None)).unwrap();
+        assert_eq!(
+            l.filament_usage(&fil).unwrap().open_units,
+            0,
+            "last step is finished"
+        );
+        l.transition_units(tr(&refs[..1], "Printing", None, None))
+            .unwrap();
+        assert_eq!(l.filament_usage(&fil).unwrap().open_units, 1);
+    }
+
+    #[test]
+    fn finished_state_helpers() {
+        for s in ["Ready", "Processed", "Packed", "Shipped", "Closed"] {
+            assert!(is_finished_state(s), "{s}");
+        }
+        for s in ["Queued", "Staged", "Printing", "Printed", "Post-Processing"] {
+            assert!(!is_finished_state(s), "{s}");
+        }
+        assert!(is_shipped_state("Shipped") && is_shipped_state("Closed"));
+        assert!(!is_shipped_state("Ready"));
+    }
+
     #[test]
     fn order_ship_fields_roundtrip_and_reopen_clears() {
         let mut ledger = ShopLedger::open_in_memory().unwrap();
@@ -3407,7 +3606,11 @@ mod tests {
             ledger.transition_units(tr("Closed")).unwrap();
             let s = ledger.snapshot().unwrap();
             assert_eq!(s.orders.iter().find(|x| x.id == o.id).unwrap().ship, f);
+            // Closed and Ready are both finished: moving between them keeps the fields.
             let s = ledger.transition_units(tr("Ready")).unwrap();
+            assert_eq!(s.orders.iter().find(|x| x.id == o.id).unwrap().ship, f);
+            // Leaving the finished states reopens the order and clears them.
+            let s = ledger.transition_units(tr("Printed")).unwrap();
             assert_eq!(
                 s.orders.iter().find(|x| x.id == o.id).unwrap().ship,
                 OrderShipFields::default()

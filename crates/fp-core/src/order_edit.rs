@@ -477,6 +477,12 @@ impl ShopLedger {
             .clone()
             .unwrap_or_else(|| "FarmPrint".to_string());
         let tx = self.conn.transaction()?;
+        // New parts reopen an order whose parts were all finished: clear tracking and ship
+        // fields (checked before anything is added or removed).
+        if !plan.added_lines.is_empty() || plan.line_edits.iter().any(|e| !e.add_copies.is_empty())
+        {
+            ShopLedger::reopen_if_finished_tx(&tx, &input.order_id, &now)?;
+        }
         let (order_code, old_name): (String, String) = tx.query_row(
             "SELECT order_code, customer_name FROM orders WHERE id = ?1",
             params![input.order_id],
@@ -1034,6 +1040,40 @@ mod tests {
                 .all(|u| u.filament_id == "fil-demo-blue"),
             "unlisted parts keep their colors"
         );
+    }
+
+    #[test]
+    fn adding_quantity_to_a_closed_order_clears_tracking_but_other_edits_do_not() {
+        use crate::models::{OrderShipFields, ShipStatus};
+        let mut l = ledger();
+        for id in ["unit-demo-1-base", "unit-demo-1-lid"] {
+            set_state(&l, id, "Shipped");
+        }
+        let f = OrderShipFields {
+            ship_status: Some(ShipStatus::Shipped),
+            packed_at: None,
+            shipped_at: Some("2026-01-03T00:00:00Z".into()),
+            tracking_number: Some("TRK-9".into()),
+            box_preset_id: None,
+        };
+        let ship = |l: &ShopLedger| {
+            l.snapshot()
+                .unwrap()
+                .orders
+                .into_iter()
+                .find(|o| o.id == "ord-demo-1")
+                .unwrap()
+                .ship
+        };
+        l.set_order_ship_fields("ord-demo-1", f.clone()).unwrap();
+        // Same quantity (only a note changes): nothing reopens.
+        let mut same = input(|_| {});
+        same.notes = "gift".into();
+        l.apply_order_edit(&same).unwrap();
+        assert_eq!(ship(&l), f);
+        // More quantity adds Queued parts, so the order is open again.
+        l.apply_order_edit(&input(|e| e.quantity = 2)).unwrap();
+        assert_eq!(ship(&l), OrderShipFields::default());
     }
 
     #[test]

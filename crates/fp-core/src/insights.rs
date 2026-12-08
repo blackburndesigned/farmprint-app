@@ -10,7 +10,7 @@
 //! - Ranges are `[start, end)`; dates for days/weeks and ship-by use the UI's time zone
 //!   offset.
 
-use crate::models::{CoreResult, Printer};
+use crate::models::{is_finished_state, is_shipped_state, CoreResult, Printer};
 use crate::seed::INSIGHTS_TRACKING_KEY;
 use crate::ShopLedger;
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, Utc};
@@ -81,8 +81,12 @@ pub struct OrderRow {
     pub created: DateTime<Utc>,
     /// When it shipped (the ship date, else its last Shipped event); None if not shipped.
     pub shipped: Option<DateTime<Utc>>,
-    /// Every part is shipped or closed (an order can be done without a ship time).
+    /// Shipped: every part is shipped (or the legacy closed), or it was marked shipped. An
+    /// order can be shipped without a ship time.
     pub done: bool,
+    /// Closed but not shipped: every part is finished (last step) and it hasn't shipped.
+    /// Finished, so not open; not counted as shipped.
+    pub closed: bool,
     pub ship_by: Option<NaiveDate>,
     pub on_hold: bool,
     pub shipping_charged_cents: i64,
@@ -102,7 +106,7 @@ impl OrderRow {
         self.merch_cents() + self.shipping_charged_cents
     }
     pub fn is_open(&self) -> bool {
-        self.shipped.is_none() && !self.done
+        self.shipped.is_none() && !self.done && !self.closed
     }
     /// Customer key: email if there is one, else the name (case and spaces ignored).
     pub fn customer_key(&self) -> String {
@@ -199,9 +203,11 @@ impl ShopLedger {
         let settings = self.get_settings()?;
         let conn = &self.conn;
         let mut parts: HashMap<String, PartInfo> = HashMap::new();
+        let mut untracked_parts: std::collections::HashSet<String> = Default::default();
         {
-            let mut st = conn
-                .prepare("SELECT id, name, grams, unit_cost, print_minutes FROM catalog_parts")?;
+            let mut st = conn.prepare(
+                "SELECT id, name, grams, unit_cost, print_minutes, is_tracked, is_color_only FROM catalog_parts",
+            )?;
             let rows = st.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -209,10 +215,14 @@ impl ShopLedger {
                     r.get::<_, f64>(2)?,
                     r.get::<_, f64>(3)?,
                     r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)? != 0 && r.get::<_, i64>(6)? == 0,
                 ))
             })?;
             for r in rows {
-                let (id, name, grams, cost, mins) = r?;
+                let (id, name, grams, cost, mins, printed) = r?;
+                if !printed {
+                    untracked_parts.insert(id.clone());
+                }
                 parts.insert(
                     id,
                     PartInfo {
@@ -385,11 +395,23 @@ impl ShopLedger {
                     continue;
                 };
                 let lines = lines_by_order.remove(&id).unwrap_or_default();
-                let all_done = {
-                    let mut units = lines.iter().flat_map(|l| l.units.iter()).peekable();
-                    units.peek().is_some()
-                        && units.all(|u| u.state == "Shipped" || u.state == "Closed")
+                // Parts that aren't printed (picture-only, color-only) never hold an order
+                // open. If nothing else is left, every unit is looked at.
+                let counted: Vec<&UnitRow> = {
+                    let all = || lines.iter().flat_map(|l| l.units.iter());
+                    let tracked: Vec<&UnitRow> = all()
+                        .filter(|u| !untracked_parts.contains(&u.part_id))
+                        .collect();
+                    if tracked.is_empty() {
+                        all().collect()
+                    } else {
+                        tracked
+                    }
                 };
+                let all_done =
+                    !counted.is_empty() && counted.iter().all(|u| is_shipped_state(&u.state));
+                let all_finished =
+                    !counted.is_empty() && counted.iter().all(|u| is_finished_state(&u.state));
                 let marked_shipped = ship_status.as_deref() == Some("shipped");
                 let shipped = shipped_at.as_deref().and_then(parse_ts).or_else(|| {
                     if all_done || marked_shipped {
@@ -407,6 +429,7 @@ impl ShopLedger {
                     created,
                     shipped,
                     done: all_done || marked_shipped,
+                    closed: all_finished && !all_done && !marked_shipped && shipped.is_none(),
                     ship_by: ship_by
                         .as_deref()
                         .and_then(|s| NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").ok()),
@@ -2251,6 +2274,8 @@ pub fn drilldown(
                 let items: i64 = o.lines.iter().map(|l| l.quantity).sum();
                 let status = if o.shipped.is_some() || o.done {
                     "Shipped"
+                } else if o.closed {
+                    "Closed"
                 } else if o.on_hold {
                     "On hold"
                 } else {
@@ -2892,6 +2917,7 @@ mod tests {
             created: ts(created),
             shipped: shipped.map(ts),
             done: shipped.is_some(),
+            closed: false,
             ship_by: None,
             on_hold: false,
             shipping_charged_cents: 0,
@@ -3467,6 +3493,171 @@ mod tests {
         let t = drilldown(&d, &rq, now(), "net_profit", None);
         assert_eq!(t.order_ids, vec![Some("a".to_string())]);
         assert_eq!(t.rows[0][8], "4.00");
+    }
+
+    #[test]
+    fn closed_but_unshipped_orders_are_finished_not_shipped() {
+        use crate::TransitionRequest;
+        let mut l = ShopLedger::open_in_memory().unwrap();
+        let ids: Vec<String> = l
+            .snapshot()
+            .unwrap()
+            .orders
+            .into_iter()
+            .find(|o| o.id == "ord-demo-1")
+            .unwrap()
+            .lines
+            .into_iter()
+            .flat_map(|ln| ln.units)
+            .map(|u| u.id)
+            .collect();
+        let go = |l: &mut ShopLedger, ids: &[String], to: &str| {
+            l.transition_units(TransitionRequest {
+                unit_ids: ids.to_vec(),
+                to_state: to.into(),
+                printer_id: None,
+                actor_device: "t".into(),
+                source_surface: "t".into(),
+                action_label: "t".into(),
+                failure_reason: None,
+                failure_note: None,
+                filament_id: None,
+            })
+            .unwrap();
+        };
+        let order = |l: &ShopLedger| {
+            l.insights_data()
+                .unwrap()
+                .orders
+                .into_iter()
+                .find(|o| o.id == "ord-demo-1")
+                .unwrap()
+        };
+        let o = order(&l);
+        assert!(o.is_open() && !o.closed && !o.done);
+
+        // One part still printing: open.
+        go(&mut l, &ids[..1], "Ready");
+        assert!(order(&l).is_open());
+
+        // Every part in the last step: finished, not open, not shipped.
+        go(&mut l, &ids, "Ready");
+        let o = order(&l);
+        assert!(o.closed && !o.done && o.shipped.is_none() && !o.is_open());
+        let d = l.insights_data().unwrap();
+        let wip: Vec<_> = d
+            .orders
+            .iter()
+            .filter(|o| o.is_open())
+            .map(|o| o.id.clone())
+            .collect();
+        assert!(!wip.contains(&"ord-demo-1".to_string()));
+        // Its parts are not "in progress" (the demo's other orders are the only ones listed).
+        assert!(!d.orders.iter().any(|o| o.id == "ord-demo-1" && o.is_open()));
+        // Shipped: done, with a ship time from the Shipped events.
+        go(&mut l, &ids, "Shipped");
+        let o = order(&l);
+        assert!(o.done && !o.closed && o.shipped.is_some() && !o.is_open());
+        // Reopened: open again.
+        go(&mut l, &ids[..1], "Printing");
+        let o = order(&l);
+        assert!(o.is_open() && !o.done && !o.closed);
+    }
+
+    #[test]
+    fn orders_placed_list_calls_a_closed_order_closed() {
+        let mut d = base();
+        let mut closed = order(
+            "a",
+            "2026-11-11T00:00:00Z",
+            None,
+            100,
+            vec![unit("u1", "Ready", 1)],
+        );
+        closed.closed = true;
+        let shipped = order(
+            "b",
+            "2026-11-11T00:00:00Z",
+            Some("2026-11-12T00:00:00Z"),
+            100,
+            vec![unit("u2", "Shipped", 1)],
+        );
+        let open = order(
+            "c",
+            "2026-11-11T00:00:00Z",
+            None,
+            100,
+            vec![unit("u3", "Queued", 1)],
+        );
+        d.orders = vec![closed, shipped, open];
+        let rq = q("2026-11-10T00:00:00Z", "2026-11-20T00:00:00Z");
+        let t = drilldown(&d, &rq, now(), "orders", None);
+        let status = |code: &str| {
+            t.rows
+                .iter()
+                .find(|r| r[0] == code)
+                .map(|r| r.last().cloned().unwrap_or_default())
+                .unwrap_or_default()
+        };
+        assert_eq!(status("A"), "Closed");
+        assert_eq!(status("B"), "Shipped");
+        assert_eq!(status("C"), "Open");
+        // A closed order is not open, so it isn't in the open-orders list.
+        let ins = compute_insights(&d, &rq, now());
+        assert_eq!(ins.wip.iter().map(|r| r.count).sum::<usize>(), 1);
+    }
+
+    #[test]
+    fn leftover_picture_only_parts_do_not_hold_a_closed_order_open() {
+        use crate::TransitionRequest;
+        let mut l = ShopLedger::open_in_memory().unwrap();
+        let units: Vec<(String, String)> = l
+            .snapshot()
+            .unwrap()
+            .orders
+            .into_iter()
+            .find(|o| o.id == "ord-demo-1")
+            .unwrap()
+            .lines
+            .into_iter()
+            .flat_map(|ln| ln.units)
+            .map(|u| (u.id, u.part_id))
+            .collect();
+        let ids: Vec<String> = units.iter().map(|u| u.0.clone()).collect();
+        l.transition_units(TransitionRequest {
+            unit_ids: ids.clone(),
+            to_state: "Ready".into(),
+            printer_id: None,
+            actor_device: "t".into(),
+            source_surface: "t".into(),
+            action_label: "t".into(),
+            failure_reason: None,
+            failure_note: None,
+            filament_id: None,
+        })
+        .unwrap();
+        // One part becomes picture-only and its unit is left half done.
+        let (uid, pid) = units[0].clone();
+        l.conn
+            .execute(
+                "UPDATE catalog_parts SET is_tracked = 0 WHERE id = ?1",
+                params![pid],
+            )
+            .unwrap();
+        l.conn
+            .execute(
+                "UPDATE part_units SET state = 'Printing' WHERE id = ?1",
+                params![uid],
+            )
+            .unwrap();
+        let o = l
+            .insights_data()
+            .unwrap()
+            .orders
+            .into_iter()
+            .find(|o| o.id == "ord-demo-1")
+            .unwrap();
+        assert!(o.closed && !o.is_open());
     }
 
     #[test]
