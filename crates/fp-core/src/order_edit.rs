@@ -10,10 +10,16 @@
 //! - A new color for a part changes only that part's Queued units; started units keep
 //!   theirs and are reported (`started_color_kept`).
 //! - Removing a line with started parts needs `confirm_started`.
+//! - Included parts (2026-12-07): unticking a part removes its units from every copy of the
+//!   line (started ones need `confirm_started`); ticking it back adds a Queued unit to every
+//!   copy. New copies get only the included parts. `None` = all Prints parts.
 //!
 //! Every change is logged in Flow (`OrderEdited`, and `LineRemoved` for removed lines).
 //! `source` and `remote_id` (website orders) are never changed.
 
+use crate::line_parts::{
+    self, check_not_empty, included_json, line_unit_parts, normalize_included,
+};
 use crate::models::{CoreError, CoreResult, ShopSnapshot};
 use crate::ShopLedger;
 use chrono::Utc;
@@ -40,6 +46,10 @@ pub struct OrderEditLine {
     /// of a new line). Parts not listed keep the colors they have.
     #[serde(default)]
     pub part_filaments: HashMap<String, String>,
+    /// Catalog part ids the line includes. `None` = all of the product's Prints parts;
+    /// an empty list is refused.
+    #[serde(default)]
+    pub included_part_ids: Option<Vec<String>>,
 }
 
 /// The whole order as the Edit Order window wants it.
@@ -90,6 +100,8 @@ pub struct CurrentLine {
     pub item_label: String,
     pub quantity: i64,
     pub custom_text: Option<String>,
+    /// Saved included parts (`None` = all Prints parts).
+    pub included: Option<Vec<String>>,
     pub units: Vec<CurrentUnit>,
 }
 
@@ -131,6 +143,19 @@ pub struct LineEdit {
     pub text_changed_started: bool,
     /// Part id -> filament for the new copies.
     pub new_copy_filaments: HashMap<String, String>,
+    /// The parts each new copy gets (part ids, in product order).
+    pub new_copy_parts: Vec<String>,
+    /// The line's included parts changed (ticked or unticked in the window).
+    pub included_changed: bool,
+    /// Included parts to save (`None` = all Prints parts).
+    pub new_included: Option<Vec<String>>,
+    /// Unticked parts (part ids) and ticked-back parts (part ids).
+    pub parts_removed: Vec<String>,
+    pub parts_added: Vec<String>,
+    /// Started units among those removed because their part was unticked.
+    pub parts_removed_started: usize,
+    /// (part id, unit_index, filament id) Queued units added to kept copies for ticked parts.
+    pub add_units: Vec<(String, i64, String)>,
 }
 
 impl LineEdit {
@@ -141,6 +166,7 @@ impl LineEdit {
             && !self.text_changed
             && self.renumber.is_empty()
             && self.old_quantity == self.new_quantity
+            && !self.included_changed
     }
 }
 
@@ -168,12 +194,35 @@ fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
+/// Plain words for a line's included parts: "all parts", or "Base + Lid only".
+pub fn parts_phrase(included: Option<&[String]>, names: &HashMap<String, String>) -> String {
+    match included {
+        None => "all parts".to_string(),
+        Some(ids) => {
+            let n: Vec<&str> = ids
+                .iter()
+                .map(|id| names.get(id).map(String::as_str).unwrap_or(id.as_str()))
+                .collect();
+            format!("{} only", n.join(" + "))
+        }
+    }
+}
+
+fn names_of(ids: &[String], names: &HashMap<String, String>) -> String {
+    ids.iter()
+        .map(|id| names.get(id).cloned().unwrap_or_else(|| id.clone()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Works out the edit. `parts` maps a product id to its tracked parts `(part id, default
-/// filament id)` in order (the parts that get units).
+/// filament id)` in order (the parts that get units); `names` maps part ids to names for
+/// the plain-language warnings.
 pub fn plan_order_edit(
     current: &[CurrentLine],
     desired: &[OrderEditLine],
     parts: &HashMap<String, Vec<(String, String)>>,
+    names: &HashMap<String, String>,
 ) -> OrderEditPlan {
     let mut plan = OrderEditPlan::default();
     let by_id: HashMap<&str, &CurrentLine> = current.iter().map(|l| (l.id.as_str(), l)).collect();
@@ -227,13 +276,22 @@ pub fn plan_order_edit(
         ));
     }
     for e in &plan.line_edits {
-        if e.removed_started > 0 {
+        let copies_started = e.removed_started - e.parts_removed_started;
+        if copies_started > 0 {
             plan.warnings.push(format!(
                 "Lowering {} from {} to {} removes {} already staged, printing or done.",
                 e.item_label,
                 e.old_quantity,
                 e.new_quantity,
-                plural(e.removed_started, "part", "parts")
+                plural(copies_started, "part", "parts")
+            ));
+        }
+        if e.parts_removed_started > 0 {
+            plan.warnings.push(format!(
+                "Removing {} from {} also removes {} already staged, printing or done.",
+                names_of(&e.parts_removed, names),
+                e.item_label,
+                plural(e.parts_removed_started, "part", "parts")
             ));
         }
         if e.started_color_kept > 0 {
@@ -291,11 +349,13 @@ fn edit_line(
 
     // Kept copies are renumbered 1..=n in their old order; new copies follow.
     let mut next = 0i64;
+    let mut kept_copies: Vec<(i64, &Vec<&CurrentUnit>)> = Vec::new();
     for (idx, units) in &copies {
         if removed.contains(idx) {
             continue;
         }
         next += 1;
+        kept_copies.push((next, units));
         if *idx != next {
             e.renumber
                 .extend(units.iter().map(|u| (u.id.clone(), next)));
@@ -303,12 +363,83 @@ fn edit_line(
     }
     e.add_copies = ((next + 1)..=new_qty).collect();
 
+    // Included parts: compare the saved list with the window's, both normalized against the
+    // product's current Prints parts.
+    let prints: &[(String, String)] = parts
+        .get(&cur.product_id)
+        .map(|v| v.as_slice())
+        .unwrap_or(&[]);
+    let prints_ids: Vec<&str> = prints.iter().map(|p| p.0.as_str()).collect();
+    let cur_inc = normalize_included(&prints_ids, cur.included.as_deref());
+    let new_inc = normalize_included(&prints_ids, want.included_part_ids.as_deref());
+    let old_parts: Vec<String> = line_unit_parts(prints, |p| p.0.as_str(), cur_inc.as_deref())
+        .into_iter()
+        .map(|p| p.0.clone())
+        .collect();
+    let new_parts: Vec<String> = line_unit_parts(prints, |p| p.0.as_str(), new_inc.as_deref())
+        .into_iter()
+        .map(|p| p.0.clone())
+        .collect();
+    e.included_changed = cur_inc != new_inc;
+    e.new_included = new_inc;
+    e.new_copy_parts = new_parts.clone();
+    // The part's color on this line: the window's choice, else a queued unit's, else default.
+    let color_for = |part_id: &str, default_fil: &str| -> String {
+        let existing = cur
+            .units
+            .iter()
+            .filter(|u| u.part_id == part_id)
+            .max_by_key(|u| (!unit_started(&u.state), u.unit_index))
+            .map(|u| u.filament_id.clone());
+        want.part_filaments
+            .get(part_id)
+            .cloned()
+            .or(existing)
+            .unwrap_or_else(|| default_fil.to_string())
+    };
+    let mut part_dropped: HashSet<&str> = HashSet::new();
+    if e.included_changed {
+        e.parts_removed = old_parts
+            .iter()
+            .filter(|p| !new_parts.contains(p))
+            .cloned()
+            .collect();
+        e.parts_added = new_parts
+            .iter()
+            .filter(|p| !old_parts.contains(p))
+            .cloned()
+            .collect();
+        for (new_idx, units) in &kept_copies {
+            // Unticked Prints parts leave every kept copy.
+            for u in units.iter() {
+                if prints_ids.contains(&u.part_id.as_str()) && !new_parts.contains(&u.part_id) {
+                    part_dropped.insert(u.id.as_str());
+                    e.removed_unit_ids.push(u.id.clone());
+                    if unit_started(&u.state) {
+                        e.removed_started += 1;
+                        e.parts_removed_started += 1;
+                    }
+                }
+            }
+            // Ticked parts the copy doesn't have yet join it as Queued units.
+            for (part_id, default_fil) in prints.iter().filter(|p| new_parts.contains(&p.0)) {
+                if !units.iter().any(|u| &u.part_id == part_id) {
+                    e.add_units
+                        .push((part_id.clone(), *new_idx, color_for(part_id, default_fil)));
+                }
+            }
+        }
+    }
+
     // Colors: only parts the window says changed; started units keep theirs.
     for (idx, units) in &copies {
         if removed.contains(idx) {
             continue;
         }
         for u in units {
+            if part_dropped.contains(u.id.as_str()) {
+                continue;
+            }
             if let Some(f) = want.part_filaments.get(&u.part_id) {
                 if *f != u.filament_id {
                     if unit_started(&u.state) {
@@ -324,24 +455,9 @@ fn edit_line(
     // New copies: the chosen color, else the part's current color on this line (a queued
     // unit first), else the catalog default.
     if !e.add_copies.is_empty() {
-        for (part_id, default_fil) in parts
-            .get(&cur.product_id)
-            .map(|v| v.as_slice())
-            .unwrap_or(&[])
-        {
-            let existing = cur
-                .units
-                .iter()
-                .filter(|u| &u.part_id == part_id)
-                .max_by_key(|u| (!unit_started(&u.state), u.unit_index))
-                .map(|u| u.filament_id.clone());
-            let fil = want
-                .part_filaments
-                .get(part_id)
-                .cloned()
-                .or(existing)
-                .unwrap_or_else(|| default_fil.clone());
-            e.new_copy_filaments.insert(part_id.clone(), fil);
+        for (part_id, default_fil) in prints.iter().filter(|p| new_parts.contains(&p.0)) {
+            e.new_copy_filaments
+                .insert(part_id.clone(), color_for(part_id, default_fil));
         }
     }
 
@@ -366,7 +482,7 @@ impl ShopLedger {
             return Err(CoreError::NotFound(format!("order {order_id}")));
         }
         let mut stmt = self.conn.prepare(
-            "SELECT id, product_id, item_label, quantity, custom_text FROM order_lines WHERE order_id = ?1 ORDER BY id",
+            "SELECT id, product_id, item_label, quantity, custom_text, included_part_ids_json FROM order_lines WHERE order_id = ?1 ORDER BY id",
         )?;
         let mut lines: Vec<CurrentLine> = stmt
             .query_map(params![order_id], |r| {
@@ -376,6 +492,9 @@ impl ShopLedger {
                     item_label: r.get(2)?,
                     quantity: r.get(3)?,
                     custom_text: r.get(4)?,
+                    included: line_parts::parse_included_json(
+                        r.get::<_, Option<String>>(5)?.as_deref(),
+                    ),
                     units: Vec::new(),
                 })
             })?
@@ -424,10 +543,22 @@ impl ShopLedger {
         Ok(out)
     }
 
+    fn part_names(&self) -> CoreResult<HashMap<String, String>> {
+        let mut stmt = self.conn.prepare("SELECT id, name FROM catalog_parts")?;
+        let names = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<Result<_, _>>()?;
+        Ok(names)
+    }
+
     /// What saving the Edit Order window would do (nothing is written).
     pub fn plan_order_edit(&self, input: &OrderEditInput) -> CoreResult<OrderEditPlan> {
+        for l in &input.lines {
+            check_not_empty(l.included_part_ids.as_deref())?;
+        }
         let (current, parts) = self.order_edit_state(&input.order_id)?;
-        Ok(plan_order_edit(&current, &input.lines, &parts))
+        let names = self.part_names()?;
+        Ok(plan_order_edit(&current, &input.lines, &parts, &names))
     }
 
     /// Saves the Edit Order window. Fails without writing anything when it would remove
@@ -450,8 +581,12 @@ impl ShopLedger {
                 return Err(CoreError::Validation("Shipping can't be negative".into()));
             }
         }
+        for l in &input.lines {
+            check_not_empty(l.included_part_ids.as_deref())?;
+        }
         let (current, parts) = self.order_edit_state(&input.order_id)?;
-        let plan = plan_order_edit(&current, &input.lines, &parts);
+        let names = self.part_names()?;
+        let plan = plan_order_edit(&current, &input.lines, &parts, &names);
         if plan.needs_confirm && !input.confirm_started {
             return Err(CoreError::Validation(format!(
                 "This edit removes {} that already started. Confirm to continue.",
@@ -479,7 +614,11 @@ impl ShopLedger {
         let tx = self.conn.transaction()?;
         // New parts reopen an order whose parts were all finished: clear tracking and ship
         // fields (checked before anything is added or removed).
-        if !plan.added_lines.is_empty() || plan.line_edits.iter().any(|e| !e.add_copies.is_empty())
+        if !plan.added_lines.is_empty()
+            || plan
+                .line_edits
+                .iter()
+                .any(|e| !e.add_copies.is_empty() || !e.add_units.is_empty())
         {
             ShopLedger::reopen_if_finished_tx(&tx, &input.order_id, &now)?;
         }
@@ -573,12 +712,20 @@ impl ShopLedger {
                     params![fil, now, id],
                 )?;
             }
+            for (part_id, idx, fil) in &e.add_units {
+                insert_unit(
+                    &tx,
+                    &input.order_id,
+                    &cur.id,
+                    &cur.product_id,
+                    part_id,
+                    *idx,
+                    fil,
+                    &now,
+                )?;
+            }
             for idx in &e.add_copies {
-                for (part_id, _) in parts
-                    .get(&cur.product_id)
-                    .map(|v| v.as_slice())
-                    .unwrap_or(&[])
-                {
+                for part_id in &e.new_copy_parts {
                     let fil = e
                         .new_copy_filaments
                         .get(part_id)
@@ -600,9 +747,27 @@ impl ShopLedger {
                 "UPDATE order_lines SET quantity = ?1, custom_text = ?2 WHERE id = ?3",
                 params![e.new_quantity, e.new_custom_text, e.line_id],
             )?;
+            if e.included_changed {
+                tx.execute(
+                    "UPDATE order_lines SET included_part_ids_json = ?1 WHERE id = ?2",
+                    params![included_json(e.new_included.as_deref()), e.line_id],
+                )?;
+            }
             let mut what: Vec<String> = Vec::new();
             if e.old_quantity != e.new_quantity {
                 what.push(format!("quantity {} → {}", e.old_quantity, e.new_quantity));
+            }
+            if e.included_changed {
+                let prints: Vec<&str> = parts
+                    .get(&cur.product_id)
+                    .map(|v| v.iter().map(|p| p.0.as_str()).collect())
+                    .unwrap_or_default();
+                let old = normalize_included(&prints, cur.included.as_deref());
+                what.push(format!(
+                    "parts {} → {}",
+                    parts_phrase(old.as_deref(), &names),
+                    parts_phrase(e.new_included.as_deref(), &names)
+                ));
             }
             if !e.filament_updates.is_empty() {
                 what.push(format!(
@@ -622,11 +787,9 @@ impl ShopLedger {
                         e.removed_started
                     ));
                 }
-                if !e.add_copies.is_empty() {
-                    note.push(format!(
-                        "added_units={}",
-                        e.add_copies.len() * parts.get(&cur.product_id).map_or(0, |v| v.len())
-                    ));
+                let added = e.add_copies.len() * e.new_copy_parts.len() + e.add_units.len();
+                if added > 0 {
+                    note.push(format!("added_units={added}"));
                 }
                 if e.started_color_kept > 0 {
                     note.push(format!("started_kept_color={}", e.started_color_kept));
@@ -663,17 +826,20 @@ impl ShopLedger {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
             let line_id = format!("line-{}", Uuid::new_v4().simple());
+            let prints: &[(String, String)] = parts
+                .get(&want.product_id)
+                .map(|v| v.as_slice())
+                .unwrap_or(&[]);
+            let prints_ids: Vec<&str> = prints.iter().map(|p| p.0.as_str()).collect();
+            let included = normalize_included(&prints_ids, want.included_part_ids.as_deref());
             tx.execute(
-                "INSERT INTO order_lines (id, order_id, product_id, item_label, quantity, unit_price_cents, custom_text)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![line_id, input.order_id, want.product_id, prod_name, qty, price, clean_text(&want.custom_text)],
+                "INSERT INTO order_lines (id, order_id, product_id, item_label, quantity, unit_price_cents, custom_text, included_part_ids_json)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![line_id, input.order_id, want.product_id, prod_name, qty, price, clean_text(&want.custom_text), included_json(included.as_deref())],
             )?;
+            let unit_parts = line_unit_parts(prints, |p| p.0.as_str(), included.as_deref());
             for idx in 1..=qty {
-                for (part_id, default_fil) in parts
-                    .get(&want.product_id)
-                    .map(|v| v.as_slice())
-                    .unwrap_or(&[])
-                {
+                for (part_id, default_fil) in unit_parts.iter().map(|p| (&p.0, &p.1)) {
                     let fil = want
                         .part_filaments
                         .get(part_id)
@@ -696,7 +862,14 @@ impl ShopLedger {
                 Some(&line_id),
                 Some(&prod_name),
                 Some(&want.product_id),
-                format!("Added {qty}× {prod_name}"),
+                if included.is_some() {
+                    format!(
+                        "Added {qty}× {prod_name} ({})",
+                        parts_phrase(included.as_deref(), &names)
+                    )
+                } else {
+                    format!("Added {qty}× {prod_name}")
+                },
                 None,
             )?;
         }
@@ -845,6 +1018,7 @@ mod tests {
             quantity: 1,
             custom_text: None,
             part_filaments: HashMap::new(),
+            included_part_ids: None,
         };
         f(&mut line);
         OrderEditInput {
@@ -1090,6 +1264,7 @@ mod tests {
                 "part-demo-lid".to_string(),
                 "fil-demo-white".to_string(),
             )]),
+            included_part_ids: None,
         }];
         let plan = l.plan_order_edit(&inp).unwrap();
         assert_eq!(plan.removed_lines.len(), 1);
@@ -1196,7 +1371,279 @@ mod tests {
             quantity: 1,
             custom_text: None,
             part_filaments: HashMap::new(),
+            included_part_ids: None,
         });
         assert!(l.apply_order_edit(&inp).is_err());
+    }
+    fn ids(v: &[&str]) -> Option<Vec<String>> {
+        Some(v.iter().map(|s| s.to_string()).collect())
+    }
+
+    fn saved_included(l: &ShopLedger, line_id: &str) -> Option<Vec<String>> {
+        l.snapshot()
+            .unwrap()
+            .orders
+            .into_iter()
+            .flat_map(|o| o.lines)
+            .find(|ln| ln.id == line_id)
+            .unwrap()
+            .included_part_ids
+    }
+
+    fn parts_of(units: &[PartUnit]) -> Vec<(i64, String)> {
+        let mut v: Vec<(i64, String)> = units
+            .iter()
+            .map(|u| (u.unit_index, u.part_id.clone()))
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn unticking_a_queued_part_removes_it_from_every_copy_without_asking() {
+        let mut l = ledger();
+        l.apply_order_edit(&input(|ln| ln.quantity = 2)).unwrap();
+        let plan = l
+            .plan_order_edit(&input(|ln| {
+                ln.quantity = 2;
+                ln.included_part_ids = ids(&["part-demo-base"]);
+            }))
+            .unwrap();
+        assert!(!plan.needs_confirm);
+        assert_eq!(plan.line_edits[0].parts_removed, vec!["part-demo-lid"]);
+        l.apply_order_edit(&input(|ln| {
+            ln.quantity = 2;
+            ln.included_part_ids = ids(&["part-demo-base"]);
+        }))
+        .unwrap();
+        assert_eq!(
+            parts_of(&line_units(&l, "line-demo-1")),
+            vec![(1, "part-demo-base".into()), (2, "part-demo-base".into())]
+        );
+        assert_eq!(saved_included(&l, "line-demo-1"), ids(&["part-demo-base"]));
+        let ev = events(&l, ORDER_EDITED_KIND);
+        assert!(
+            ev.iter()
+                .any(|e| e.action_label.contains("parts all parts → Base only")),
+            "{:?}",
+            ev.iter()
+                .map(|e| e.action_label.clone())
+                .collect::<Vec<_>>()
+        );
+        // More copies of a partial line get only the included part.
+        l.apply_order_edit(&input(|ln| {
+            ln.quantity = 3;
+            ln.included_part_ids = ids(&["part-demo-base"]);
+        }))
+        .unwrap();
+        assert_eq!(line_units(&l, "line-demo-1").len(), 3);
+        assert!(line_units(&l, "line-demo-1")
+            .iter()
+            .all(|u| u.part_id == "part-demo-base"));
+    }
+
+    #[test]
+    fn unticking_a_started_part_needs_confirmation() {
+        let mut l = ledger();
+        set_state(&l, "unit-demo-1-lid", "Printing");
+        let edit = |confirm: bool| {
+            let mut i = input(|ln| ln.included_part_ids = ids(&["part-demo-base"]));
+            i.confirm_started = confirm;
+            i
+        };
+        let plan = l.plan_order_edit(&edit(false)).unwrap();
+        assert!(plan.needs_confirm);
+        assert_eq!(plan.started_units_removed, 1);
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.starts_with("Removing Lid from") && w.contains("1 part already")),
+            "{:?}",
+            plan.warnings
+        );
+        let before = line_units(&l, "line-demo-1");
+        assert!(l.apply_order_edit(&edit(false)).is_err());
+        assert_eq!(
+            sig(&line_units(&l, "line-demo-1")),
+            sig(&before),
+            "nothing written"
+        );
+        l.apply_order_edit(&edit(true)).unwrap();
+        assert_eq!(
+            parts_of(&line_units(&l, "line-demo-1")),
+            vec![(1, "part-demo-base".into())]
+        );
+        let ev = events(&l, ORDER_EDITED_KIND);
+        let last = ev
+            .iter()
+            .find(|e| e.action_label.contains("parts"))
+            .unwrap();
+        assert!(last
+            .failure_note
+            .as_deref()
+            .unwrap_or_default()
+            .contains("started_or_later=1"));
+    }
+
+    #[test]
+    fn ticking_a_part_back_adds_queued_units_to_every_copy() {
+        let mut l = ledger();
+        l.apply_order_edit(&input(|ln| {
+            ln.quantity = 2;
+            ln.included_part_ids = ids(&["part-demo-base"]);
+        }))
+        .unwrap();
+        set_state(&l, &line_units(&l, "line-demo-1")[0].id, "Printed");
+        l.apply_order_edit(&input(|ln| {
+            ln.quantity = 2;
+            ln.included_part_ids = None;
+            ln.part_filaments
+                .insert("part-demo-lid".into(), "fil-demo-white".into());
+        }))
+        .unwrap();
+        let units = line_units(&l, "line-demo-1");
+        let lids: Vec<_> = units
+            .iter()
+            .filter(|u| u.part_id == "part-demo-lid")
+            .collect();
+        assert_eq!(lids.len(), 2);
+        assert!(lids
+            .iter()
+            .all(|u| u.state == "Queued" && u.filament_id == "fil-demo-white"));
+        assert_eq!(
+            lids.iter().map(|u| u.unit_index).collect::<Vec<_>>(),
+            vec![1, 2]
+        );
+        assert_eq!(units.iter().filter(|u| u.state == "Printed").count(), 1);
+        assert_eq!(saved_included(&l, "line-demo-1"), None);
+    }
+
+    #[test]
+    fn empty_and_unknown_part_lists() {
+        let mut l = ledger();
+        let empty = input(|ln| ln.included_part_ids = Some(vec![]));
+        assert!(l.plan_order_edit(&empty).is_err());
+        assert!(l.apply_order_edit(&empty).is_err());
+        // Unknown ids only: treated as all parts, so nothing changes.
+        let unknown = input(|ln| ln.included_part_ids = ids(&["gone"]));
+        let plan = l.plan_order_edit(&unknown).unwrap();
+        assert!(plan.line_edits.iter().all(|e| e.is_noop()));
+        // Every part ticked is the same as all parts.
+        let all = input(|ln| ln.included_part_ids = ids(&["part-demo-lid", "part-demo-base"]));
+        assert!(l.plan_order_edit(&all).unwrap().line_edits[0].is_noop());
+    }
+
+    #[test]
+    fn a_new_line_with_some_parts_gets_only_those() {
+        let mut l = ledger();
+        let mut inp = input(|_| {});
+        inp.lines.push(OrderEditLine {
+            line_id: None,
+            product_id: "prod-demo-widget".into(),
+            quantity: 2,
+            custom_text: None,
+            part_filaments: HashMap::new(),
+            included_part_ids: ids(&["part-demo-lid"]),
+        });
+        l.apply_order_edit(&inp).unwrap();
+        let snap = l.snapshot().unwrap();
+        let o = snap.orders.iter().find(|o| o.id == "ord-demo-1").unwrap();
+        let new = o.lines.iter().find(|ln| ln.id != "line-demo-1").unwrap();
+        assert_eq!(new.included_part_ids, ids(&["part-demo-lid"]));
+        assert_eq!(new.units.len(), 2);
+        assert!(new.units.iter().all(|u| u.part_id == "part-demo-lid"));
+        assert!(events(&l, ORDER_EDITED_KIND)
+            .iter()
+            .any(|e| e.action_label == "Added 2× Widget (Lid only)"));
+    }
+
+    #[test]
+    fn new_order_and_add_line_make_units_only_for_included_parts() {
+        use crate::line_parts::LineOptions;
+        use crate::CreateOrderInput;
+        let mut l = ledger();
+        let opts = |v: &[&str]| LineOptions {
+            included_part_ids: ids(v),
+        };
+        // First product, quantity 3: one line per copy, each partial.
+        let snap = l
+            .create_order_with(
+                CreateOrderInput {
+                    customer_name: "Partial".into(),
+                    customer_email: String::new(),
+                    product_id: "prod-demo-widget".into(),
+                    quantity: 3,
+                    is_rush: false,
+                    custom_text: None,
+                },
+                opts(&["part-demo-lid"]),
+            )
+            .unwrap();
+        let o = snap
+            .orders
+            .iter()
+            .find(|o| o.customer_name == "Partial")
+            .unwrap()
+            .clone();
+        assert_eq!(o.lines.len(), 3);
+        for ln in &o.lines {
+            assert_eq!(ln.included_part_ids, ids(&["part-demo-lid"]));
+            assert_eq!(parts_of(&ln.units).len(), 1);
+            assert_eq!(ln.units[0].part_id, "part-demo-lid");
+        }
+        // Second product, quantity 2: one line with two copies.
+        let snap = l
+            .add_order_line_with(
+                &o.id,
+                "prod-demo-widget",
+                2,
+                None,
+                None,
+                opts(&["part-demo-base"]),
+            )
+            .unwrap();
+        let o = snap.orders.iter().find(|x| x.id == o.id).unwrap();
+        let added = o.lines.iter().find(|ln| ln.quantity == 2).unwrap();
+        assert_eq!(
+            parts_of(&added.units),
+            vec![(1, "part-demo-base".into()), (2, "part-demo-base".into())]
+        );
+        // The older quantity path keeps the line to its parts.
+        let lid = added.id.clone();
+        l.update_order_line(&lid, Some(3), None).unwrap();
+        let units = line_units(&l, &lid);
+        assert_eq!(units.len(), 3);
+        assert!(units.iter().all(|u| u.part_id == "part-demo-base"));
+        // An empty list is refused; all parts ticked is stored as all parts (NULL).
+        assert!(l
+            .add_order_line_with(
+                &o.id,
+                "prod-demo-widget",
+                1,
+                None,
+                None,
+                LineOptions {
+                    included_part_ids: Some(vec![]),
+                }
+            )
+            .is_err());
+        let snap = l
+            .add_order_line_with(
+                &o.id,
+                "prod-demo-widget",
+                1,
+                None,
+                None,
+                opts(&["part-demo-base", "part-demo-lid"]),
+            )
+            .unwrap();
+        let o = snap.orders.iter().find(|x| x.id == o.id).unwrap();
+        assert_eq!(
+            o.lines
+                .iter()
+                .filter(|ln| ln.included_part_ids.is_none())
+                .count(),
+            1
+        );
     }
 }

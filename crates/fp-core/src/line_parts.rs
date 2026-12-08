@@ -15,6 +15,15 @@ use rusqlite::{params, Connection};
 /// The message shown when a line would have no parts.
 pub const NEEDS_ONE_PART: &str = "An order line needs at least one part.";
 
+/// Optional per-line choices when a line is made (New Order, Add Line). Kept apart from
+/// `CreateOrderInput` so older callers keep compiling unchanged.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct LineOptions {
+    /// Catalog part ids to include. `None` = all Prints parts; an empty list is refused.
+    #[serde(default)]
+    pub included_part_ids: Option<Vec<String>>,
+}
+
 /// One Prints part of a product, as unit creation and pricing need it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PrintsPart {
