@@ -214,4 +214,10 @@ check(/usePersistentState<\(typeof VIEWS\)\[number\]>\("filament\.view", "rack"/
 check(/"weigh_spool"/.test(page) && /"add_spool"/.test(page) && /"set_filament_stock_levels"/.test(page), "Weigh, Add spool and levels wired");
 check(!/askConfirm|fp-modal-window/.test(page), "inspector, weigh and the spool pick are inline, never a dialog");
 check(/buildFilamentTiles\(snapshot\)/.test(page), "every number comes from the tile builder");
+check(/icon: FilamentSpool/.test(read("components", "DockAndHeader.tsx")) && !/Disc3/.test(read("components", "DockAndHeader.tsx")), "sidebar uses the spool icon");
+check(/filament: filamentAttention \|\| undefined/.test(read("App.tsx")), "sidebar badge for Low, Short and Out");
+const lib = read("components", "FilamentLibrarySheet.tsx");
+check(/Open Filament shelf/.test(lib) && /<FilamentStatusPill/.test(lib), "library sheet links to the Filament page and shows pills");
+check(/<GroupStockPill/.test(read("views", "printers", "PartsToPrintView.tsx")), "Parts to Print group headers show the pill");
+
 done();

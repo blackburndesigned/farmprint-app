@@ -11,6 +11,8 @@ import type { TransitionOptions } from "./markPrinting";
 export interface SuggestedPrintGroup {
   key: string; productId: string; productName: string; filamentName: string; filamentHex: string; material: string;
   units: PartUnit[]; customerNames: string[]; orderCodes: string[]; suggestedPrinter?: Printer;
+  /** The group's filament (first unit's), for its stock pill. */
+  filamentId?: string;
 }
 
 export interface PrintersQueueCommonProps {
@@ -25,6 +27,8 @@ export interface PrintersQueueCommonProps {
   onSnapshotUpdated?: (next: ShopSnapshot) => void;
   onOpenFilamentLibrary?: () => void;
   onOpenSettingsPrinters?: () => void;
+  /** Opens the Filament page (from the library sheet's link). */
+  onOpenFilamentPage?: () => void;
 }
 
 export const LANE_COLORS = ["#2563eb", "#0d9488", "#7c3aed", "#d97706", "#db2777", "#16a34a"];

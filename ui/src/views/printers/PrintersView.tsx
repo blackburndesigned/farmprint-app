@@ -26,7 +26,7 @@ import "./feeders.css";
 import { UNASSIGNED_LANE_ID, printerLaneUnits, unassignedLaneUnits } from "./markPrinting";
 
 export const PrintersView: React.FC<PrintersQueueCommonProps> = ({
-  snapshot, onTransition, onSelectUnit, wallMode: controlledWall, onToggleWallMode, onSnapshotUpdated,
+  snapshot, onTransition, onSelectUnit, wallMode: controlledWall, onToggleWallMode, onSnapshotUpdated, onOpenFilamentPage,
 }) => {
   const [localWall, setLocalWall] = useState(false);
   const wallMode = controlledWall !== undefined ? controlledWall : localWall;
@@ -625,6 +625,7 @@ export const PrintersView: React.FC<PrintersQueueCommonProps> = ({
             onSnapshotUpdated?.(s);
           }}
           onClose={() => setShowFilamentModal(false)}
+          onOpenFilamentPage={onOpenFilamentPage}
         />
             )}
     </div>

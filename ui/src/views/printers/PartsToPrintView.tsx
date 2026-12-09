@@ -26,6 +26,20 @@ import {
 } from "./partSelection";
 import { CirclePlay, Package, Printer } from "lucide-react";
 import { Icon } from "../../icons";
+import type { FilamentTileModel } from "../../filamentTile";
+import { buildFilamentTiles } from "../../filamentTileBuilder";
+import { gramsText } from "../../filamentStock";
+import { FilamentStatusPill } from "../filament/FilamentStatusPill";
+
+/** Stock pill on a filament group header: Low / Short / Out only; nothing for OK or Not tracked. */
+const GroupStockPill: React.FC<{ tile: FilamentTileModel | undefined; units: PartUnit[] }> = ({ tile, units }) => {
+  if (!tile) return null;
+  const grams = units.reduce((a, u) => a + (u.grams || 0), 0);
+  const title =
+    (tile.status === "out" ? "Out of stock." : `About ${gramsText(tile.onHandGrams)} on hand.`) +
+    (grams > 0 ? ` This group needs about ${gramsText(grams)}.` : "");
+  return <FilamentStatusPill tile={tile} title={title} />;
+};
 
 /** Header checkbox for a group: checked, unchecked, or mixed when only some are selected. */
 const GroupCheck: React.FC<{ sel: Selection; ids: string[]; label: string; onToggle: () => void }> = ({
@@ -226,6 +240,8 @@ export const PartsToPrintView: React.FC<PrintersQueueCommonProps> = ({
     }
   };
 
+  const filamentTiles = useMemo(() => new Map(buildFilamentTiles(snapshot).map((t) => [t.filamentId, t])), [snapshot]);
+
   const colorGroups: SuggestedPrintGroup[] = useMemo(() => {
     const map = new Map<string, SuggestedPrintGroup>();
     for (const u of waitingUnits) {
@@ -249,6 +265,7 @@ export const PartsToPrintView: React.FC<PrintersQueueCommonProps> = ({
         map.set(key, {
           key,
           filamentName: u.filament_name,
+          filamentId: u.filament_id,
           filamentHex: u.filament_hex,
           material: u.filament_material || "PLA",
           productId: u.product_id,
@@ -445,16 +462,20 @@ export const PartsToPrintView: React.FC<PrintersQueueCommonProps> = ({
             >
               {grp.filamentName}
             </div>
-            <div
-              style={{
-                fontSize: 10.5,
-                opacity: 0.86,
-                whiteSpace: "nowrap",
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-              }}
-            >
-              {grp.productName}
+            <div style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
+              <GroupStockPill tile={grp.filamentId ? filamentTiles.get(grp.filamentId) : undefined} units={grp.units} />
+              <div
+                style={{
+                  fontSize: 10.5,
+                  opacity: 0.86,
+                  whiteSpace: "nowrap",
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  minWidth: 0,
+                }}
+              >
+                {grp.productName}
+              </div>
             </div>
           </div>
           <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>

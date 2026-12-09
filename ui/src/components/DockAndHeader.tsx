@@ -3,8 +3,8 @@ import "../index.css";
 import { BrandLogo } from "./BrandLogo";
 import { shortcut } from "../platform";
 import { isTypingTarget } from "../uiFeedback";
-import { Archive, Box, ChartColumn, Check, CircleUser, ClipboardList, Disc3, History, LayoutGrid, Printer, Repeat, Settings, Siren, Truck, TriangleAlert, type LucideIcon } from "lucide-react";
-import { Icon } from "../icons";
+import { Archive, Box, ChartColumn, Check, CircleUser, ClipboardList, History, LayoutGrid, Printer, Repeat, Settings, Siren, Truck, TriangleAlert, type LucideIcon } from "lucide-react";
+import { FilamentSpool, Icon } from "../icons";
 import { normalizeTab } from "./tabRedirects";
 
 export type DockTab =
@@ -27,7 +27,7 @@ export const DOCK_TABS: DockTabSpec[] = [
   { id: "parts", icon: LayoutGrid, label: "Parts to Print", shortcut: shortcut("4") },
   { id: "overstock", icon: Archive, label: "Overstock", shortcut: shortcut("5") },
   // Placeholder lucide icon: the custom spool icon is part of the shelf art (Phase 2).
-  { id: "filament", icon: Disc3, label: "Filament", shortcut: shortcut("F", true) },
+  { id: "filament", icon: FilamentSpool, label: "Filament", shortcut: shortcut("F", true) },
   { id: "flow", icon: Repeat, label: "Flow", shortcut: shortcut("6") },
   { id: "products", icon: Box, label: "Products", shortcut: shortcut("7") },
   { id: "ready", icon: Truck, label: "Ready to Ship", shortcut: shortcut("8") },
