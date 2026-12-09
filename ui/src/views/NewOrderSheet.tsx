@@ -66,6 +66,7 @@ import {
   swatchInvokeArgs,
   useFilamentSwatchForm,
 } from "../filamentSwatchForm";
+import { TEST_BENCH_SOURCE, isShopOrderSource } from "../orderSource";
 
 /** One created order line's own picture. Persist per order line, locally only. */
 export interface NewOrderLineThumbnail {
@@ -635,6 +636,8 @@ export const NewOrderSheet: React.FC<{
       customText: l.customText.trim() || null, rush: isRush,
       includedPartIds: includedPartIds(l.product, l.excludedPartIds),
       unitPriceCents: typedPriceToSend(l.product, l.excludedPartIds, l.linePriceText),
+      // Test bench orders behave like manual ones everywhere except filament inventory.
+      source: TEST_BENCH_SOURCE,
     });
     const created = snap.orders.find((o) => !before.has(o.id));
     if (created) {
@@ -896,7 +899,7 @@ export const NewOrderSheet: React.FC<{
         )}
         {partsNote && <div style={{ ...caption, color: "#ff9f0a" }} role="note">{partsNote}</div>}
         {activePartial && (() => {
-          const website = isEdit && editOrder!.source !== "manual" && !!activeLine.lineId;
+          const website = isEdit && isShopOrderSource(editOrder!.source) && !!activeLine.lineId;
           if (website) {
             return <div style={caption} data-fp-line-price="website">Website order: keeps the price the shop charged ({dollars(loadedLine?.unit_price_cents ?? 0)} each).</div>;
           }

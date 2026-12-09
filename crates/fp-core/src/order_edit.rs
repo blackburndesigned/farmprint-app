@@ -640,8 +640,9 @@ impl ShopLedger {
             params![input.order_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        // Website orders keep the price the shop charged.
-        let website = source != "manual";
+        // Website orders keep the price the shop charged. Test bench orders are typed here
+        // like manual ones.
+        let website = source != "manual" && source != crate::inventory::TEST_BENCH_SOURCE;
         let name = input.customer_name.trim().to_string();
         tx.execute(
             "UPDATE orders SET customer_name = ?1, customer_email = ?2, notes = ?3, is_rush = ?4, is_on_hold = ?5,

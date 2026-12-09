@@ -1159,7 +1159,8 @@ impl<'a> Ctx<'a> {
 fn channel_label(source: &str) -> String {
     match source {
         "website" => "Website".into(),
-        "manual" | "" => "Manual".into(),
+        // Test bench orders are made by hand in New Order: they count as Manual here.
+        "manual" | "" | crate::inventory::TEST_BENCH_SOURCE => "Manual".into(),
         other => {
             let mut c = other.chars();
             c.next()
@@ -3736,5 +3737,15 @@ mod tests {
             (ins.filament.cost_cents, ins.filament.failed_cost_cents),
             (200, 100)
         );
+    }
+}
+
+#[cfg(test)]
+mod channel_label_tests {
+    #[test]
+    fn test_bench_orders_count_as_manual() {
+        assert_eq!(super::channel_label("test_bench"), "Manual");
+        assert_eq!(super::channel_label("manual"), "Manual");
+        assert_eq!(super::channel_label("website"), "Website");
     }
 }
