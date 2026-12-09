@@ -5,7 +5,7 @@
 // Never invent numbers: an unknown roll size has no fill, a color without spools is Not tracked
 // and never warns, and a status needs a level the user set (or the shop default).
 import type { FilamentTileModel, FilamentStockStatus, SpoolArtState, TileFrontSpool } from "./filamentTile";
-import type { FilamentShelfGroup } from "./filament/FilamentRack";
+import type { FilamentRackGroup } from "./filament/FilamentRack";
 import type { ColorStock, FilamentSwatch, InventorySettings, Printer, Product, ShopSnapshot, Spool } from "./types";
 import { brandLine } from "./filamentStock";
 
@@ -194,7 +194,7 @@ function loadedIds(printers: Printer[]): Set<string> {
 }
 
 /** Part units per product and color in the orders, for ranking "about N more …". */
-function useCounts(snapshot: TileSnapshot): Map<string, number> {
+function countUsable(snapshot: TileSnapshot): Map<string, number> {
   const m = new Map<string, number>();
   for (const o of snapshot.orders ?? []) {
     for (const line of o.lines ?? []) {
@@ -221,7 +221,7 @@ export function buildFilamentTiles(snapshot: TileSnapshot, opts: BuildOptions = 
   const settings = inv?.settings ?? DEFAULT_SETTINGS;
   const stockById = new Map((inv?.colors ?? []).map((c) => [c.filament_id, c]));
   const loaded = loadedIds(snapshot.printers ?? []);
-  const counts = useCounts(snapshot);
+  const counts = countUsable(snapshot);
   return snapshot.filaments.map((f) => buildTile(f, stockById.get(f.id) ?? null, (inv?.spools ?? []).filter((s) => s.filament_id === f.id && s.state !== "finished"), {
     settings,
     loaded: loaded.has(f.id),
@@ -298,7 +298,7 @@ export function filamentBadgeCount(tiles: Pick<FilamentTileModel, "status">[]): 
 export type RackGroupBy = "material" | "brand" | "vendor";
 
 /** Groups for the rack: one per material (or brand / vendor) as typed, A–Z, blank last; tiles A–Z. */
-export function groupTiles(tiles: FilamentTileModel[], by: RackGroupBy, filaments: FilamentSwatch[]): FilamentShelfGroup[] {
+export function groupTiles(tiles: FilamentTileModel[], by: RackGroupBy, filaments: FilamentSwatch[]): FilamentRackGroup[] {
   const vendor = new Map(filaments.map((f) => [f.id, (f.vendor || "").trim()]));
   const keyOf = (t: FilamentTileModel) => (by === "material" ? t.material : by === "brand" ? t.brand : vendor.get(t.filamentId) || "");
   const blank = by === "material" ? "No material" : by === "brand" ? "No brand" : "No vendor";

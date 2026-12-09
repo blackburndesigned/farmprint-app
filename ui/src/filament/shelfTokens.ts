@@ -56,6 +56,8 @@ export interface ShelfTokens {
   badgeEdge: string;
   /** Selection and keyboard focus ring. */
   focus: string;
+  /** Soft halo around the keyboard focus ring (plain rgba: no color-mix, so older WebKit draws it). */
+  focusSoft: string;
 }
 
 export const SHELF_TOKENS: Record<"light" | "dark" | "lightContrast" | "darkContrast", ShelfTokens> = {
@@ -101,6 +103,7 @@ export const SHELF_TOKENS: Record<"light" | "dark" | "lightContrast" | "darkCont
     badgeInk: "#3a3a3f",
     badgeEdge: "rgba(0, 0, 0, 0.14)",
     focus: "#0a84ff",
+    focusSoft: "rgba(10, 132, 255, 0.28)",
   },
   dark: {
     frame: "#8a8d95",
@@ -144,6 +147,7 @@ export const SHELF_TOKENS: Record<"light" | "dark" | "lightContrast" | "darkCont
     badgeInk: "#e6e7ea",
     badgeEdge: "rgba(255, 255, 255, 0.16)",
     focus: "#0a84ff",
+    focusSoft: "rgba(10, 132, 255, 0.35)",
   },
   lightContrast: {
     frame: "#000000",
@@ -187,6 +191,7 @@ export const SHELF_TOKENS: Record<"light" | "dark" | "lightContrast" | "darkCont
     badgeInk: "#000000",
     badgeEdge: "#000000",
     focus: "#0040dd",
+    focusSoft: "rgba(0, 64, 221, 0.3)",
   },
   darkContrast: {
     frame: "#ffffff",
@@ -230,6 +235,7 @@ export const SHELF_TOKENS: Record<"light" | "dark" | "lightContrast" | "darkCont
     badgeInk: "#ffffff",
     badgeEdge: "#ffffff",
     focus: "#409cff",
+    focusSoft: "rgba(64, 156, 255, 0.4)",
   },
 };
 

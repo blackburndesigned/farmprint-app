@@ -8,8 +8,8 @@
 .fp-fil-side-ghost { filter: none; }
 .fp-fil-side-ghost-line { fill: none; stroke: var(--fil-ghost); stroke-width: 0.8; stroke-dasharray: 2.4 2; }
 .fp-fil-side-low { fill: none; stroke: var(--fil-low-ring); stroke-width: 1.5; }
-.fp-fil-band { transition: y 250ms ease-out, height 250ms ease-out; }
-.fp-fil-band-edge { transition: y1 250ms ease-out, y2 250ms ease-out; }
+/* The fill is a transform (scaleY around the hub), not an SVG geometry attribute, so it animates in WebKit. */
+.fp-fil-band { transition: transform 250ms ease-out; }
 
 /* ---- face-on spool (detail view) ---- */
 .fp-fil-spool { position: relative; flex: none; width: var(--s); height: var(--s); }
@@ -21,7 +21,7 @@
 .fp-fil-hub-edge { fill: none; stroke: var(--fil-hub-edge); stroke-width: 0.6; }
 .fp-fil-hole { fill: var(--fil-hole); }
 .fp-fil-low-ring { fill: none; stroke: var(--fil-low-ring); stroke-width: 1.8; }
-.fp-fil-wind-clip, .fp-fil-wind-edge { transition: r 250ms ease-out; }
+.fp-fil-wind { transition: transform 250ms ease-out; }
 .fp-fil-label {
   position: absolute; left: 50%; bottom: 11%; transform: translateX(-50%);
   width: 68%; padding: calc(var(--s) * 0.02) calc(var(--s) * 0.035) calc(var(--s) * 0.024);
@@ -86,7 +86,7 @@
   border-radius: 0 0 2px 2px;
   box-shadow: inset 0 1px 0 var(--fil-lip-hi), inset 0 -1px 0 var(--fil-lip-edge), 0 7px 9px -6px var(--fil-lip-shadow);
 }
-.fp-rack-row { position: relative; z-index: 2; display: flex; padding: 0 var(--pad); height: 100%; }
+.fp-rack-row { position: relative; z-index: 2; display: flex; padding: 0 var(--pad) 0 calc(var(--pad) + var(--lead, 0px)); height: 100%; }
 
 /* ---- a tile: spool on the rails, label on the lip ---- */
 .fp-rack-tile {
@@ -108,7 +108,7 @@
 }
 .fp-rack-ring { position: absolute; z-index: 5; inset: -4px -5px; border-radius: 5px; pointer-events: none; box-shadow: 0 0 0 2.5px var(--fil-focus); opacity: 0; transition: opacity 120ms ease-out; }
 .fp-rack-tile[aria-current="true"] .fp-rack-ring, .fp-rack-tile:focus-visible .fp-rack-ring { opacity: 1; }
-.fp-rack-tile:focus-visible .fp-rack-ring { box-shadow: 0 0 0 2.5px var(--fil-focus), 0 0 0 6px color-mix(in srgb, var(--fil-focus) 28%, transparent); }
+.fp-rack-tile:focus-visible .fp-rack-ring { box-shadow: 0 0 0 2.5px var(--fil-focus), 0 0 0 6px var(--fil-focus-soft); }
 .fp-rack-gap { flex: none; height: calc(var(--rail) - 3px); }
 
 /* The paper label stuck to the lip. */
@@ -127,6 +127,19 @@
 .fp-rack-label-brand { font-size: var(--lb); font-weight: 500; color: var(--fil-ink-soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .fp-rack-label-amount { font-size: var(--la); font-weight: 500; color: var(--fil-ink-soft); font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .fp-rack-tile.is-ghost .fp-rack-label { opacity: 0.86; }
+
+/* Marks that did not win the chip (not weighed yet, loaded on a printer): small marks in the label's corner. */
+.fp-rack-label-marks { position: absolute; right: 2px; bottom: 2px; display: flex; gap: 2px; align-items: center; }
+.fp-rack-mark {
+  display: inline-flex; align-items: center; justify-content: center; width: 11px; height: 11px; border-radius: 50%;
+  font-size: 8px; font-weight: 700; line-height: 1; background: var(--fil-badge-bg); color: var(--fil-badge-ink);
+  box-shadow: 0 0 0 0.5px var(--fil-badge-edge);
+}
+.fp-rack-mark svg { width: 7px; height: 7px; }
+.fp-fil-compact .fp-rack-label-marks { right: 1px; bottom: 1px; gap: 1px; }
+.fp-fil-compact .fp-rack-mark { width: 8px; height: 8px; font-size: 6px; }
+.fp-fil-compact .fp-rack-mark svg { width: 5px; height: 5px; }
+/* A shelf of only out or untracked spools stands low (its spool height and headroom come from inline variables). */
 .fp-rack-tile[aria-current="true"] .fp-rack-label, .fp-rack-tile:focus-visible .fp-rack-label { box-shadow: 0 0 0 2px var(--fil-focus), 0 1px 1.5px rgba(0, 0, 0, 0.4); }
 
 /* ---- reduced motion: state still changes, instantly; no lift ---- */

@@ -22,6 +22,7 @@ import { OrderRePoseModal, renderOrderThumbnail } from "./lazy3D";
 import { useOutlinedSrc } from "./thumbnailOutline";
 import { fitBox } from "./partThumbnails";
 import { productForOrderLine } from "./lineParts";
+import { isShopOrderSource } from "./orderSource";
 
 export type OrderThumbSource = "new_order" | "re_pose" | "website" | "recolor";
 
@@ -197,9 +198,9 @@ export function lineViewCamera(line: OrderLine): ViewCamera | null {
   return raw && typeof raw === "object" ? raw : null;
 }
 
-/** Orders that came from the shop (FarmPrint's own New Order writes "manual"). */
+/** Orders that came from the shop. FarmPrint's own New Order writes "manual" and the Test bench writes "test_bench"; neither is a website order. */
 export function isWebsiteOrder(order: Order): boolean {
-  return (order.source || "").trim().toLowerCase() !== "manual";
+  return isShopOrderSource(order.source);
 }
 
 // ---- background renders (website orders, recolors): one at a time ---------------------
