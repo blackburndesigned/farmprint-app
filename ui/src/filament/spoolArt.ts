@@ -17,12 +17,14 @@ export const SPOOL = {
   holeR: 6.8,
 } as const;
 
-/** Spool sizes and spacing for the two shelf densities (px). */
-export const SHELF_DENSITY = {
-  comfortable: { spool: 120, cell: 150, gap: 14, pad: 24, rim: 24 },
-  compact: { spool: 84, cell: 104, gap: 10, pad: 16, rim: 20 },
+/** Rack sizes and spacing for the two densities (px). h/w: the standing spool; cell: one slot on the shelf;
+ *  head: room above the spool for chips and sealed spares; rail: the wire rails; lip: the front lip that
+ *  carries the paper labels; pad: from the frame post to the first slot; maxCols: spools per shelf. */
+export const RACK_DENSITY = {
+  comfortable: { h: 120, w: 60, cell: 68, head: 34, rail: 9, lip: 60, pad: 24, maxCols: 12, title: 26 },
+  compact: { h: 80, w: 40, cell: 43, head: 30, rail: 7, lip: 40, pad: 18, maxCols: 18, title: 22 },
 } as const;
-export type ShelfDensity = keyof typeof SHELF_DENSITY;
+export type ShelfDensity = keyof typeof RACK_DENSITY;
 
 /**
  * Outer radius of the winding for a fill fraction. The fraction is of filament volume, so the
@@ -35,11 +37,47 @@ export function fillRadius(fraction: number | null, rHub: number = SPOOL.hubR, r
   return Math.sqrt(rHub * rHub + f * (rOut * rOut - rHub * rHub));
 }
 
-/** How many spool cells fit on one board for a shelf this wide (at least one). */
-export function shelfColumns(width: number, density: ShelfDensity): number {
-  const d = SHELF_DENSITY[density];
-  if (!(width > 0)) return 1;
-  return Math.max(1, Math.floor((width - 2 * d.pad + d.gap) / (d.cell + d.gap)));
+/** Spools per shelf for a rack this wide: as many as fit, never more than the density's cap, and no more
+ *  than the biggest group needs (at least one). */
+export function rackColumns(width: number, density: ShelfDensity, biggestGroup = Infinity): number {
+  const d = RACK_DENSITY[density];
+  const fit = width > 0 ? Math.floor((width - 2 * d.pad) / d.cell) : 1;
+  return Math.max(1, Math.min(d.maxCols, fit, Math.max(1, Math.floor(biggestGroup))));
+}
+
+/** Total rack width for a number of slots per shelf. */
+export function rackWidth(cols: number, density: ShelfDensity): number {
+  const d = RACK_DENSITY[density];
+  return Math.max(1, Math.floor(cols)) * d.cell + 2 * d.pad;
+}
+
+/** The standing (side-view) spool is drawn in a 50 × 100 box, so every density just scales it. */
+export const SIDE = {
+  w: 50,
+  h: 100,
+  /** Thickness of one flange. */
+  flangeT: 3.6,
+  /** Half the flange height (the flange stands a little taller than a full winding). */
+  flangeHalf: 50,
+  /** Half the band height on a full roll; same ratio to the flange as the face-on drawing. */
+  windHalf: (50 * SPOOL.windMaxR) / SPOOL.flangeR,
+  /** Half the hub height: what shows when the roll is empty. */
+  hubHalf: (50 * SPOOL.hubR) / SPOOL.flangeR,
+} as const;
+
+/** Fill fraction the drawing uses: sealed is full, a ghost is empty, otherwise the model's (null = unknown). */
+export function drawnFraction(tile: FilamentTileModel): number | null {
+  return tile.front.kind === "sealed" ? 1 : tile.front.kind === "ghost" ? 0 : tile.front.fillFraction;
+}
+
+/**
+ * The filament band of the standing spool: it is centered on the hub, and its height follows the
+ * same volume rule as the face-on winding (a fraction of the filament, so half the roll stands more
+ * than half way up). Empty = just the hub's height; unknown size (null) = a full band.
+ */
+export function sideBand(fraction: number | null): { top: number; height: number } {
+  const half = (fillRadius(fraction) / SPOOL.flangeR) * SIDE.flangeHalf;
+  return { top: SIDE.flangeHalf - half, height: 2 * half };
 }
 
 /** Splits tiles into boards of `cols` each. */
@@ -125,7 +163,7 @@ export function spoolDrawing(tile: FilamentTileModel): SpoolDrawing {
   const { rgb, alpha } = splitHexAlpha(tile.hex);
   const kind = tile.front.kind;
   const translucent = tile.translucent || alpha < 1;
-  const fraction = kind === "sealed" ? 1 : kind === "ghost" ? 0 : tile.front.fillFraction;
+  const fraction = drawnFraction(tile);
   const lum = relativeLuminance(rgb);
   return {
     kind,

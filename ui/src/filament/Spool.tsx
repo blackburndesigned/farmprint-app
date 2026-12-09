@@ -14,14 +14,14 @@ export interface SpoolProps {
   tile: FilamentTileModel;
   /** Edge length in px (default 120, the comfortable shelf size). */
   size?: number;
-  /** Paper label with brand · line, color name and grams (off in the compact density). */
+  /** Paper label on the flange (off by default: the shelf-edge label is the label now). */
   showLabel?: boolean;
   /** Draw as a sealed spare behind the front spool: no label, no chips, no ring. */
   spare?: boolean;
 }
 
-/** The drawing alone; place it inside an element with the .fp-fil class (FilamentShelf does). */
-export const Spool: React.FC<SpoolProps> = ({ tile, size = 120, showLabel = true, spare = false }) => {
+/** The drawing alone; place it inside an element with the .fp-fil class. */
+export const Spool: React.FC<SpoolProps> = ({ tile, size = 120, showLabel = false, spare = false }) => {
   ensureShelfStyles();
   const raw = useId();
   const id = (k: string) => "fil" + raw.replace(/[^a-zA-Z0-9_-]/g, "") + k;
