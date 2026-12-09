@@ -4,9 +4,6 @@ import type { FilamentSwatch } from "./types";
 
 /** Default color for a new swatch. Same starting color the library form has always used. */
 export const DEFAULT_SWATCH_HEX = "#FF8D28";
-/** Prefill used only by the Filament Library form. The order picker leaves these blank. */
-export const LIBRARY_COST_DEFAULT = 22.99;
-export const LIBRARY_GRAMS_DEFAULT = 1000;
 
 export type FilamentSwatchFormValues = {
   name: string;
@@ -28,19 +25,19 @@ const emptyFields = {
   hex: DEFAULT_SWATCH_HEX,
 };
 
-/** Library footer: cost and spool weight start filled in. */
-export const LIBRARY_SWATCH_DEFAULTS: FilamentSwatchFormValues = {
-  ...emptyFields,
-  costPerKg: String(LIBRARY_COST_DEFAULT),
-  gramsRemaining: String(LIBRARY_GRAMS_DEFAULT),
-};
-
-/** New Order / Edit Order inline form: cost and spool weight start blank. */
+/**
+ * New Order / Edit Order inline form: cost and spool weight start blank.
+ * Blank means unknown. Never invent numbers: a new color has no stock until a spool is
+ * added or counted, and no cost until one is typed.
+ */
 export const ORDER_SWATCH_DEFAULTS: FilamentSwatchFormValues = {
   ...emptyFields,
   costPerKg: "",
   gramsRemaining: "",
 };
+
+/** Library footer: blank too (it used to prefill 22.99 per kg and 1000 g). */
+export const LIBRARY_SWATCH_DEFAULTS: FilamentSwatchFormValues = { ...ORDER_SWATCH_DEFAULTS };
 
 export function isFilamentNameValid(name: string): boolean {
   return name.trim().length > 0;
@@ -51,10 +48,14 @@ function parseOr(raw: string, fallback: number): number {
   return Number.isFinite(n) ? n : fallback;
 }
 
-/** Arguments for `add_filament_swatch`. Order policy stores blank cost/grams as 0 (never the library prefills). */
+/**
+ * Arguments for `add_filament_swatch`. Both forms send blank (or unreadable) cost and grams
+ * as 0, which fp-core stores as "unknown": no cost estimate and no spool (Not tracked).
+ * Typed grams become the color's first open spool, counted by hand.
+ */
 export function swatchInvokeArgs(
   values: FilamentSwatchFormValues,
-  policy: FilamentSwatchCostPolicy
+  _policy: FilamentSwatchCostPolicy
 ): {
   name: string;
   brand: string;
@@ -66,16 +67,8 @@ export function swatchInvokeArgs(
 } {
   const costRaw = values.costPerKg.trim();
   const gramsRaw = values.gramsRemaining.trim();
-  let cost_per_kg: number;
-  let grams_remaining: number;
-  if (policy === "order") {
-    cost_per_kg = costRaw ? parseOr(costRaw, 0) : 0;
-    grams_remaining = gramsRaw ? parseOr(gramsRaw, 0) : 0;
-  } else {
-    // Same as the library form: empty or 0 falls back to the prefilled defaults.
-    cost_per_kg = parseFloat(values.costPerKg) || LIBRARY_COST_DEFAULT;
-    grams_remaining = parseFloat(values.gramsRemaining) || LIBRARY_GRAMS_DEFAULT;
-  }
+  const cost_per_kg = costRaw ? Math.max(0, parseOr(costRaw, 0)) : 0;
+  const grams_remaining = gramsRaw ? Math.max(0, parseOr(gramsRaw, 0)) : 0;
   return {
     name: values.name.trim(),
     brand: values.brand,

@@ -346,7 +346,8 @@ export const FilamentLibrarySheet: React.FC<{
                       <div style={{ fontSize: 10.5, color: "rgba(235,235,245,0.55)" }}>
                         {displayBrand(sw.brand)}
                         {sw.material ? ` • ${sw.material}` : ""}
-                        {` • ${Math.round(sw.grams_remaining)}g`}
+                        {/* 0 = no stock counted yet (blank means unknown, never a made-up number). */}
+                        {sw.grams_remaining > 0 ? ` • ${Math.round(sw.grams_remaining)}g` : ""}
                       </div>
                     </div>
                   </div>

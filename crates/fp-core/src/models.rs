@@ -907,18 +907,12 @@ pub struct UpsertFilamentInput {
     pub brand: String,
     pub material: String,
     pub hex: String,
-    #[serde(default = "default_cost_per_kg")]
+    /// Blank = 0 = unknown. Never an invented price.
+    #[serde(default)]
     pub cost_per_kg: f64,
-    #[serde(default = "default_grams_rem")]
+    /// Blank = 0 = unknown (no spool). Never an invented stock count.
+    #[serde(default)]
     pub grams_remaining: f64,
-}
-
-fn default_cost_per_kg() -> f64 {
-    22.99
-}
-
-fn default_grams_rem() -> f64 {
-    1000.0
 }
 
 impl ShopSettings {
