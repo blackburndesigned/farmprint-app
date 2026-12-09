@@ -1,4 +1,5 @@
 import { FilamentLibrarySheet } from "./components/FilamentLibrarySheet";
+import { buildFilamentTiles, filamentBadgeCount } from "./filamentTileBuilder";
 import { loadShopSettings, setShopSettings, stepLabel, useShopSettings } from "./settingsStore";
 import { countedUnits, isOrderFinished, pictureOnlyFor, unfinishedUnits } from "./orderClosed";
 import { setLabelCatalog } from "./orderLabels";
@@ -730,6 +731,8 @@ export default function App() {
     return snapshot.flow_events.filter((ev) => Date.parse(ev.created_at) >= t0).length;
   }, [snapshot.flow_events]);
 
+  const filamentAttention = useMemo(() => filamentBadgeCount(buildFilamentTiles(snapshot)), [snapshot]);
+
   const dockBadges = {
           orders: activeOrders.length,
           // Orders on the floor (open work), not every part ever made.
@@ -737,8 +740,8 @@ export default function App() {
           printers: snapshot.printers.length,
           parts: waitingParts.length,
           overstock: snapshot.overstock.length,
-          // Short + Out + Low comes with the stock warnings (a later phase): none in Phase 1.
-          filament: undefined,
+          // Colors that are Low, Short or Out (state, not a notification).
+          filament: filamentAttention || undefined,
           flow: flowToday,
           products: snapshot.products.length,
           ready: readyToShipOrders.length,
@@ -914,6 +917,7 @@ export default function App() {
             wallMode={andonWallMode}
             onToggleWallMode={setAndonWallMode}
             onSnapshotUpdated={setSnapshot}
+            onOpenFilamentPage={() => setActiveTab("filament")}
           />
         )}
 
@@ -1116,6 +1120,7 @@ export default function App() {
             flashBanner("Filament library updated");
           }}
           onClose={() => setShowFilamentLibrarySheet(false)}
+          onOpenFilamentPage={() => setActiveTab("filament")}
         />
       )}
 

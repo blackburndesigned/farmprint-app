@@ -7,6 +7,8 @@ import { X } from "lucide-react";
 import { Icon } from "../icons";
 import { displayBrand, displayVendor } from "../filamentLabels";
 import { FilamentSwatchForm } from "./FilamentSwatchForm";
+import { buildFilamentTiles } from "../filamentTileBuilder";
+import { FilamentStatusPill } from "../views/filament/FilamentStatusPill";
 import {
   LIBRARY_SWATCH_DEFAULTS,
   filamentFormSuggestions,
@@ -33,7 +35,10 @@ export const FilamentLibrarySheet: React.FC<{
   snapshot: ShopSnapshot;
   onSnapshot: (s: ShopSnapshot) => void;
   onClose: () => void;
-}> = ({ snapshot, onSnapshot, onClose }) => {
+  /** Opens the Filament page (stock is managed there). Hidden when not given. */
+  onOpenFilamentPage?: () => void;
+}> = ({ snapshot, onSnapshot, onClose, onOpenFilamentPage }) => {
+  const tileById = useMemo(() => new Map(buildFilamentTiles(snapshot).map((t) => [t.filamentId, t])), [snapshot]);
   const [selectedVendor, setSelectedVendor] = useState<string>("All");
   const [selectedBrand, setSelectedBrand] = useState<string>("All");
   const [selectedMaterial, setSelectedMaterial] = useState<string>("All");
@@ -143,6 +148,19 @@ export const FilamentLibrarySheet: React.FC<{
             </div>
           </div>
           <div style={{ display: "flex", gap: 8 }}>
+            {onOpenFilamentPage && (
+              <button
+                type="button"
+                className="fp-btn"
+                title="Spools, weights and stock for every color"
+                onClick={() => {
+                  onClose();
+                  onOpenFilamentPage();
+                }}
+              >
+                Open Filament shelf
+              </button>
+            )}
             <button type="button" className="fp-btn" onClick={onClose}>
               Done
             </button>
@@ -340,8 +358,9 @@ export const FilamentLibrarySheet: React.FC<{
                       }}
                     />
                     <div style={{ minWidth: 0 }}>
-                      <div style={{ fontSize: 12.5, fontWeight: 700, color: "#f8fafc" }}>
+                      <div style={{ fontSize: 12.5, fontWeight: 700, color: "#f8fafc", display: "flex", alignItems: "center", gap: 6 }}>
                         {sw.name}
+                        <FilamentStatusPill tile={tileById.get(sw.id)} />
                       </div>
                       <div style={{ fontSize: 10.5, color: "rgba(235,235,245,0.55)" }}>
                         {displayBrand(sw.brand)}
