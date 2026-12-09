@@ -4,7 +4,7 @@
 // FilamentTileModel; all numbers and states are computed upstream.
 import React, { useId } from "react";
 import type { FilamentTileModel } from "../filamentTile";
-import { SPOOL, labelAmountText, spoolDrawing } from "./spoolArt";
+import { SPOOL, drawnFraction, labelAmountText, scaleAround, spoolDrawing, windScale } from "./spoolArt";
 import { ensureShelfStyles } from "./shelfStyles";
 import "./filamentShelf.css";
 
@@ -26,7 +26,8 @@ export const Spool: React.FC<SpoolProps> = ({ tile, size = 120, showLabel = fals
   const raw = useId();
   const id = (k: string) => "fil" + raw.replace(/[^a-zA-Z0-9_-]/g, "") + k;
   const url = (k: string) => "url(#" + id(k) + ")";
-  const d = spoolDrawing(spare ? { ...tile, front: { ...tile.front, kind: "sealed", fillFraction: 1 }, artState: "ok", unverified: false } : tile);
+  const t = spare ? { ...tile, front: { ...tile.front, kind: "sealed" as const, fillFraction: 1 }, artState: "ok" as const, unverified: false } : tile;
+  const d = spoolDrawing(t);
   const ghost = d.kind === "ghost";
   const hasWinding = !ghost && d.rFill > SPOOL.hubR + 0.3;
   const grooveColor = d.groove === "dark" ? "#000000" : "#ffffff";
@@ -84,9 +85,6 @@ export const Spool: React.FC<SpoolProps> = ({ tile, size = 120, showLabel = fals
             <rect width="2.5" height="2.5" fill="#d6dce4" />
             <rect x="2.5" y="2.5" width="2.5" height="2.5" fill="#d6dce4" />
           </pattern>
-          <clipPath id={id("clip")}>
-            <circle className="fp-fil-wind-clip" cx={C} cy={C} r={d.rFill} />
-          </clipPath>
         </defs>
 
         {ghost ? (
@@ -100,26 +98,23 @@ export const Spool: React.FC<SpoolProps> = ({ tile, size = 120, showLabel = fals
             <circle className="fp-fil-flange" cx={C} cy={C} r={SPOOL.flangeR} />
             {/* Molded step where the flange meets the barrel. */}
             <circle cx={C} cy={C} r={SPOOL.windMaxR + 1.6} fill="none" style={{ stroke: "var(--fil-flange-edge)" }} strokeWidth="0.35" opacity="0.7" />
-            {hasWinding && (
-              <g clipPath={url("clip")}>
-                {d.translucent && <circle cx={C} cy={C} r={SPOOL.windMaxR} fill={url("checker")} />}
-                <circle cx={C} cy={C} r={SPOOL.windMaxR} fill={url("wind")} opacity={d.alpha} />
-                <circle cx={C} cy={C} r={SPOOL.windMaxR} fill={url("groove")} />
-                <circle cx={C} cy={C} r={SPOOL.windMaxR} fill={url("sheen")} />
-              </g>
-            )}
-            {hasWinding && (
+            {/* The winding is drawn full and scaled around the center: a CSS transform, so the fill animates in WebKit too. */}
+            <g className="fp-fil-wind" style={{ transform: scaleAround(hasWinding ? windScale(drawnFraction(t)) : 0, C, C, "xy") }}>
+              {d.translucent && <circle cx={C} cy={C} r={SPOOL.windMaxR} fill={url("checker")} />}
+              <circle cx={C} cy={C} r={SPOOL.windMaxR} fill={url("wind")} opacity={d.alpha} />
+              <circle cx={C} cy={C} r={SPOOL.windMaxR} fill={url("groove")} />
+              <circle cx={C} cy={C} r={SPOOL.windMaxR} fill={url("sheen")} />
               <circle
-                className="fp-fil-wind-edge"
-                cx={C} cy={C} r={d.rFill} fill="none"
+                cx={C} cy={C} r={SPOOL.windMaxR} fill="none"
                 stroke={d.dottedEdge ? (d.edge === "light" ? "rgba(255,255,255,0.75)" : d.rim) : d.rim}
                 strokeOpacity={d.dottedEdge ? 0.9 : 0.55}
-                strokeWidth={d.dottedEdge ? 1.3 : 0.8}
+                strokeWidth={d.dottedEdge ? 1.3 : 0.9}
                 strokeDasharray={d.dottedEdge ? "0.01 2.6" : undefined}
                 strokeLinecap="round"
+                vectorEffect={d.dottedEdge ? undefined : "non-scaling-stroke"}
               />
-            )}
-            {hasWinding && edgeColor && !d.dottedEdge && <circle className="fp-fil-wind-edge" cx={C} cy={C} r={d.rFill - 0.4} fill="none" stroke={edgeColor} strokeWidth="0.5" />}
+              {edgeColor && !d.dottedEdge && <circle cx={C} cy={C} r={SPOOL.windMaxR - 0.4} fill="none" stroke={edgeColor} strokeWidth="0.6" vectorEffect="non-scaling-stroke" />}
+            </g>
             {/* Core and bore. */}
             <circle cx={C} cy={C} r={SPOOL.hubR} fill={url("hub")} />
             <circle className="fp-fil-hub-edge" cx={C} cy={C} r={SPOOL.hubR} />

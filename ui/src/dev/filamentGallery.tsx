@@ -10,7 +10,7 @@ import ReactDOM from "react-dom/client";
 import "../index.css";
 import "../theme.css";
 import { SAMPLE_FILAMENT_TILES, type FilamentTileModel } from "../filamentTile";
-import { FilamentRack, type FilamentShelfGroup } from "../filament/FilamentRack";
+import { FilamentRack, type FilamentRackGroup } from "../filament/FilamentRack";
 import { Spool } from "../filament/Spool";
 import { labelAmountText } from "../filament/spoolArt";
 import { FilamentSpool, Icon } from "../icons";
@@ -28,7 +28,7 @@ function v(key: SampleKey, id: string, name: string, hex: string, line: string, 
 
 const OPEN = (f: number, g: number) => ({ front: { spoolId: "s", kind: "open" as const, fillFraction: f, remainingGrams: g, sizeGrams: 1000 }, onHandGrams: g, sealedSpares: 0, loaded: false });
 
-const SHELF: FilamentShelfGroup[] = [
+const SHELF: FilamentRackGroup[] = [
   {
     id: "pla", title: "PLA", tiles: [
       v("ok", "white", "Bone White", "#F3F0E8", "PLA Basic", { ...OPEN(0.92, 920), sealedSpares: 2, loaded: true }),

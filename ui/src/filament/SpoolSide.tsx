@@ -4,7 +4,7 @@
 // flanges and the hub. Takes only the FilamentTileModel.
 import React, { useId } from "react";
 import type { FilamentTileModel } from "../filamentTile";
-import { SIDE, shade, sideBand, spoolDrawing } from "./spoolArt";
+import { SIDE, bandScale, scaleAround, shade, sideBand, spoolDrawing } from "./spoolArt";
 import { ensureShelfStyles } from "./shelfStyles";
 import "./filamentShelf.css";
 
@@ -14,6 +14,8 @@ export interface SpoolSideProps {
   height?: number;
   /** A sealed spare standing behind the front spool: a full sealed roll, no state marks. */
   spare?: boolean;
+  /** Ghost only: draw a low dashed outline this many px tall (a short shelf), as wide as a normal spool. */
+  lowHeight?: number;
 }
 
 const W = SIDE.w;
@@ -21,7 +23,7 @@ const H = SIDE.h;
 const T = SIDE.flangeT;
 
 /** The drawing alone; place it inside an element with the .fp-fil class (FilamentRack does). */
-export const SpoolSide: React.FC<SpoolSideProps> = ({ tile, height = 120, spare = false }) => {
+export const SpoolSide: React.FC<SpoolSideProps> = ({ tile, height = 120, spare = false, lowHeight }) => {
   ensureShelfStyles();
   const raw = useId();
   const id = (k: string) => "fs" + raw.replace(/[^a-zA-Z0-9_-]/g, "") + k;
@@ -29,7 +31,8 @@ export const SpoolSide: React.FC<SpoolSideProps> = ({ tile, height = 120, spare 
   const t = spare ? { ...tile, front: { ...tile.front, kind: "sealed" as const, fillFraction: 1 }, artState: "ok" as const, unverified: false } : tile;
   const d = spoolDrawing(t);
   const ghost = d.kind === "ghost";
-  const band = sideBand(d.kind === "sealed" ? 1 : d.kind === "ghost" ? 0 : t.front.fillFraction);
+  const drawn = d.kind === "sealed" ? 1 : d.kind === "ghost" ? 0 : t.front.fillFraction;
+  const band = sideBand(drawn);
   const hubTop = H / 2 - SIDE.hubHalf;
   const hasWinding = !ghost && band.height > 2 * SIDE.hubHalf + 0.6;
   const x0 = T - 0.4;
@@ -37,6 +40,18 @@ export const SpoolSide: React.FC<SpoolSideProps> = ({ tile, height = 120, spare 
   const edgeLine = d.edge === "dark" ? "rgba(0,0,0,0.4)" : d.edge === "light" ? "rgba(255,255,255,0.5)" : null;
   const sheenW = d.translucent ? 0.5 : 0.34;
 
+  if (ghost && lowHeight) {
+    const w = (height * W) / H;
+    const vh = (lowHeight / w) * W;
+    return (
+      <svg className="fp-fil-side fp-fil-side-ghost" viewBox={"0 0 " + W + " " + vh} width={w} height={lowHeight} aria-hidden="true" focusable="false" data-kind="ghost">
+        <rect className="fp-fil-side-ghost-line" x="0.6" y="0.6" width={W - 1.2} height={vh - 1.2} rx="2.2" />
+        <line className="fp-fil-side-ghost-line" x1={T} x2={T} y1="2.5" y2={vh - 2.5} />
+        <line className="fp-fil-side-ghost-line" x1={W - T} x2={W - T} y1="2.5" y2={vh - 2.5} />
+        <rect className="fp-fil-side-ghost-line" x={T} y={vh / 2 - vh * 0.17} width={W - 2 * T} height={vh * 0.34} />
+      </svg>
+    );
+  }
   return (
     <svg
       className={"fp-fil-side" + (ghost ? " fp-fil-side-ghost" : "")}
@@ -106,28 +121,35 @@ export const SpoolSide: React.FC<SpoolSideProps> = ({ tile, height = 120, spare 
           {/* Core between the flanges: all that shows on an empty spool. */}
           <rect x={x0} y={hubTop} width={bw} height={2 * SIDE.hubHalf} fill={url("hub")} />
           <rect x={x0} y={hubTop} width={bw} height={2 * SIDE.hubHalf} fill="none" style={{ stroke: "var(--fil-hub-edge)" }} strokeWidth="0.4" />
-          {hasWinding && (
-            <g>
-              {d.translucent && <rect className="fp-fil-band" x={x0} y={band.top} width={bw} height={band.height} fill={url("checker")} />}
-              <rect className="fp-fil-band" x={x0} y={band.top} width={bw} height={band.height} fill={url("band")} opacity={d.alpha} />
-              <rect className="fp-fil-band" x={x0} y={band.top} width={bw} height={band.height} fill={url("hl")} />
-              <rect className="fp-fil-band" x={x0} y={band.top} width={2.2} height={band.height} fill={url("aoL")} />
-              <rect className="fp-fil-band" x={x0 + bw - 2.2} y={band.top} width={2.2} height={band.height} fill={url("aoR")} />
-              <rect className="fp-fil-band" x={x0} y={band.top} width={bw} height={band.height} fill="none" stroke={d.rim} strokeOpacity="0.5" strokeWidth="0.5" />
-              {edgeLine && !d.dottedEdge && (
+          {/* The band is drawn at full height and scaled around the hub: a CSS transform, so the fill animates in WebKit too. */}
+          <g className="fp-fil-band" style={{ transform: scaleAround(hasWinding ? bandScale(drawn) : 0, W / 2, H / 2, "y") }}>
+            {(() => {
+              const top = H / 2 - SIDE.windHalf;
+              const hgt = 2 * SIDE.windHalf;
+              return (
                 <>
-                  <line className="fp-fil-band-edge" x1={x0} x2={x0 + bw} y1={band.top + 0.3} y2={band.top + 0.3} stroke={edgeLine} strokeWidth="0.5" />
-                  <line className="fp-fil-band-edge" x1={x0} x2={x0 + bw} y1={band.top + band.height - 0.3} y2={band.top + band.height - 0.3} stroke={edgeLine} strokeWidth="0.5" />
+                  {d.translucent && <rect x={x0} y={top} width={bw} height={hgt} fill={url("checker")} />}
+                  <rect x={x0} y={top} width={bw} height={hgt} fill={url("band")} opacity={d.alpha} />
+                  <rect x={x0} y={top} width={bw} height={hgt} fill={url("hl")} />
+                  <rect x={x0} y={top} width={2.2} height={hgt} fill={url("aoL")} />
+                  <rect x={x0 + bw - 2.2} y={top} width={2.2} height={hgt} fill={url("aoR")} />
+                  <rect x={x0} y={top} width={bw} height={hgt} fill="none" stroke={d.rim} strokeOpacity="0.5" strokeWidth="0.6" vectorEffect="non-scaling-stroke" />
+                  {edgeLine && !d.dottedEdge && (
+                    <>
+                      <line x1={x0} x2={x0 + bw} y1={top + 0.3} y2={top + 0.3} stroke={edgeLine} strokeWidth="0.6" vectorEffect="non-scaling-stroke" />
+                      <line x1={x0} x2={x0 + bw} y1={top + hgt - 0.3} y2={top + hgt - 0.3} stroke={edgeLine} strokeWidth="0.6" vectorEffect="non-scaling-stroke" />
+                    </>
+                  )}
+                  {d.dottedEdge && (
+                    <>
+                      <line x1={x0 + 1} x2={x0 + bw - 1} y1={top + 0.2} y2={top + 0.2} stroke="rgba(255,255,255,0.9)" strokeWidth="1.1" strokeDasharray="0.01 2.4" strokeLinecap="round" />
+                      <line x1={x0 + 1} x2={x0 + bw - 1} y1={top + hgt - 0.2} y2={top + hgt - 0.2} stroke="rgba(0,0,0,0.55)" strokeWidth="1.1" strokeDasharray="0.01 2.4" strokeLinecap="round" />
+                    </>
+                  )}
                 </>
-              )}
-              {d.dottedEdge && (
-                <>
-                  <line x1={x0 + 1} x2={x0 + bw - 1} y1={band.top + 0.2} y2={band.top + 0.2} stroke={d.edge === "light" ? "rgba(255,255,255,0.85)" : "rgba(255,255,255,0.9)"} strokeWidth="1.1" strokeDasharray="0.01 2.4" strokeLinecap="round" />
-                  <line x1={x0 + 1} x2={x0 + bw - 1} y1={band.top + band.height - 0.2} y2={band.top + band.height - 0.2} stroke={d.edge === "light" ? "rgba(0,0,0,0.6)" : "rgba(0,0,0,0.55)"} strokeWidth="1.1" strokeDasharray="0.01 2.4" strokeLinecap="round" />
-                </>
-              )}
-            </g>
-          )}
+              );
+            })()}
+          </g>
           {/* The two flanges: light plastic, a touch taller than a full winding. */}
           <rect x="0" y="0" width={T} height={H} rx="1.3" fill={url("fl")} />
           <rect x={W - T} y="0" width={T} height={H} rx="1.3" fill={url("fl")} />

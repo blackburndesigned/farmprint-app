@@ -4,7 +4,7 @@
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { SAMPLE_FILAMENT_TILES } from "../../src/filamentTile";
-import { RACK_DENSITY, SIDE, SPOOL, chunkRows, contrastRatio, drawnFraction, edgeTone, fillRadius, labelAmountText, rackColumns, rackWidth, sideBand, spoolDrawing, tileTooltip } from "../../src/filament/spoolArt";
+import { RACK_DENSITY, SIDE, SPOOL, chunkRows, contrastRatio, drawnFraction, edgeTone, fillRadius, labelAmountText, isShortShelf, rackColumns, rackFrameWidth, RACK_MAX_WIDTH, bandScale, windScale, scaleAround, sideBand, tileAriaLabel, tileMarks, spoolDrawing, tileTooltip } from "../../src/filament/spoolArt";
 import { SHELF_TOKENS, shelfTextPairs } from "../../src/filament/shelfTokens";
 import { check, done } from "./check";
 
@@ -69,17 +69,44 @@ check(near(sideBand(-1).height, sideBand(0).height) && near(sideBand(9).height, 
 check(near(sideBand(0.52).height / 2, fillRadius(0.52) * (SIDE.flangeHalf / SPOOL.flangeR)), "side band = face-on radius scaled to the flange");
 check(drawnFraction(S.sealedOnly) === 1 && drawnFraction(S.out) === 0 && drawnFraction(S.unknownSize) === null && drawnFraction(S.ok) === 0.52, "drawn fraction: sealed full, ghost empty, unknown null");
 
-// Rack layout
-check(rackColumns(0, "comfortable") === 1, "unmeasured width: one column");
-check(rackColumns(2000, "comfortable") === RACK_DENSITY.comfortable.maxCols, "wide window: capped at the density's spools per shelf");
-check(rackColumns(2000, "compact") > rackColumns(2000, "comfortable"), "compact packs more spools per shelf");
-check(rackColumns(2000, "comfortable", 3) === 3, "a rack never gets wider than its biggest group");
+// Fill animation is a transform: scales match the drawn size
+check(near(bandScale(1), 1) && near(bandScale(null), 1), "full roll: band scale 1");
+check(near(bandScale(0), (2 * SIDE.hubHalf) / (2 * SIDE.windHalf)), "empty roll: band scale = hub height over full height");
+check(near(bandScale(0.5) * 2 * SIDE.windHalf, sideBand(0.5).height), "band scale reproduces the band height");
+check(near(windScale(1), 1) && near(windScale(0.5) * SPOOL.windMaxR, fillRadius(0.5)), "winding scale reproduces the fill radius");
+check(scaleAround(0.5, 25, 50, "y") === "translate(25px, 50px) scaleY(0.5000) translate(-25px, -50px)", "scaleAround is translate · scale · translate (no transform-origin needed)");
+check(scaleAround(0, 25, 50, "y").includes("scaleY(0.0010)") && scaleAround(5, 50, 50, "xy").includes("scale(1.0000)"), "scale is clamped to a drawable range");
+
+// Rack layout: shelves grow to the container width and wrap by it
 const cd = RACK_DENSITY.comfortable;
+check(rackColumns(0, "comfortable") === 1, "unmeasured width: one column");
+check(rackColumns(1200, "comfortable") === Math.floor((1200 - 2 * cd.pad) / cd.cell), "columns fill the container width");
+check(rackColumns(1200, "comfortable") > 12, "a wide window is not capped at a dozen spools per shelf");
+check(rackColumns(2000, "compact") > rackColumns(2000, "comfortable"), "compact packs more spools per shelf");
+check(rackFrameWidth(1200, "comfortable") === 1200, "the rack frame spans the container");
+check(rackFrameWidth(9000, "comfortable") === RACK_MAX_WIDTH, "only an extremely wide window caps the rack");
 check(rackColumns(2 * cd.pad + cd.cell, "comfortable") === 1 && rackColumns(2 * cd.pad + 2 * cd.cell, "comfortable") === 2, "columns follow cell width");
-check(rackWidth(3, "comfortable") === 3 * cd.cell + 2 * cd.pad, "rack width = slots + frame");
 check(JSON.stringify(chunkRows([1, 2, 3, 4, 5], 2)) === "[[1,2],[3,4],[5]]", "rows wrap onto new shelves");
 check(RACK_DENSITY.compact.cell - RACK_DENSITY.compact.w <= 4, "compact: spools packed nearly touching");
 check(RACK_DENSITY.comfortable.lip >= 56 && RACK_DENSITY.compact.lip >= 36, "lip is tall enough for the label in both densities");
+
+// A shelf where every spool is out or not tracked stands low; a mixed shelf keeps full height
+check(isShortShelf([S.out, S.untracked]) && isShortShelf([S.out]), "all out or untracked: short shelf");
+check(!isShortShelf([S.out, S.ok]) && !isShortShelf([]), "a mixed or empty shelf is a normal shelf");
+
+// One chip above a spool, ranked Out > Short > Low > ? > printer; the rest move to the label
+const m = (over: Partial<typeof S.ok>) => tileMarks({ ...S.ok, loaded: false, unverified: false, ...over });
+check(m({ status: "out", unverified: true, loaded: true }).chip === "out" && m({ status: "out", unverified: true, loaded: true }).labelMarks.join() === "unverified,loaded", "Out wins; ? and printer go to the label");
+check(m({ status: "short", unverified: true }).chip === "short" && m({ status: "short", unverified: true }).labelMarks.join() === "unverified", "Short beats ?");
+check(m({ status: "low", loaded: true }).chip === "low" && m({ status: "low", loaded: true }).labelMarks.join() === "loaded", "Low beats the printer");
+check(m({ unverified: true, loaded: true }).chip === "unverified" && m({ unverified: true, loaded: true }).labelMarks.join() === "loaded", "? beats the printer");
+check(m({ loaded: true }).chip === "loaded" && m({ loaded: true }).labelMarks.length === 0, "printer alone is the chip");
+check(m({}).chip === null && m({}).labelMarks.length === 0, "nothing to show: no chip, no marks");
+check(m({ status: "untracked", unverified: true }).chip === null, "untracked never shows ?");
+check(S.short.status === "short" && tileMarks(S.short).chip === "short", "short sample shows the Short chip");
+check(tileAriaLabel({ ...S.ok, loaded: true, unverified: true }).endsWith("not weighed yet, loaded on a printer"), "accessible name carries the marks");
+check(tileAriaLabel({ ...S.ok, loaded: false }) === S.ok.accessibleName, "no marks: the model's name is unchanged");
+check(tileTooltip({ ...S.ok, loaded: true }).includes("Loaded on a printer"), "tooltip says it is loaded");
 
 // Contrast: every text pair at 4.5:1 in every theme
 for (const [theme, tokens] of Object.entries(SHELF_TOKENS)) {
@@ -102,7 +129,9 @@ const root = (() => { try { statSync(join(src, "filament")); return src; } catch
 const css = readFileSync(join(root, "filament", "filamentShelf.css"), "utf8");
 check(/@media \(prefers-reduced-motion: reduce\)[^@]*transition: none/.test(css), "prefers-reduced-motion removes transitions");
 check(/prefers-reduced-motion[\s\S]*fp-rack-lift \{ transform: none/.test(css), "reduced motion removes the hover lift");
-check(/transition: r 250ms ease-out/.test(css) && /\.fp-fil-band \{ transition: y 250ms ease-out, height 250ms ease-out/.test(css), "fill change animates over 250 ms (both views)");
+check(/\.fp-fil-wind \{ transition: transform 250ms ease-out/.test(css) && /\.fp-fil-band \{ transition: transform 250ms ease-out/.test(css), "fill change animates over 250 ms with a transform (both views)");
+check(!/transition: (r|y|height)\b/.test(css), "no SVG geometry transitions (WebKit does not animate them)");
+check(!/color-mix/.test(css), "no color-mix in the stylesheet (older WebKit)");
 const tokens = readFileSync(join(root, "filament", "shelfStyles.ts"), "utf8");
 check(tokens.includes("prefers-contrast: more"), "prefers-contrast: more switches to the high-contrast tokens");
 
