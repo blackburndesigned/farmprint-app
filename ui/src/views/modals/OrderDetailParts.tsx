@@ -12,6 +12,7 @@ import { OrderLinePicture, OrderLineRePoseModal } from "../../orderLineThumbs";
 import { OrderLine3DViewer } from "../../lazy3D";
 import { Maximize2, PenLine } from "lucide-react";
 import { Icon } from "../../icons";
+import { orderSourceLabel } from "../../orderSource";
 
 /** A pending "Set Item Status" change waiting for confirmation. */
 export type UnitStatusConfirm = {
@@ -201,7 +202,7 @@ export const OrderSummaryCard: React.FC<{
             { label: "Units", value: `${doneTracked.length}/${allTracked.length}` },
             { label: "Products", value: `${selectedOrder.lines.length} (${totalQty} qty)` },
             { label: "Placed", value: new Date(selectedOrder.created_at).toLocaleDateString(undefined, { month: "short", day: "numeric" }) },
-            { label: "Source", value: selectedOrder.source || "website" },
+            { label: "Source", value: orderSourceLabel(selectedOrder.source) },
             ...(selectedOrder.ship_by ? [{ label: "Ship by", value: shipByLabel(selectedOrder.ship_by) }] : []),
             { label: "Cost (est.)", value: fmtUsd(selectedOrder.estimated_cost_cents) },
             { label: "Price", value: fmtUsd(selectedOrder.total_revenue_cents) },

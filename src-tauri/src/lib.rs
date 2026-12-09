@@ -1680,8 +1680,14 @@ fn dispatch_invoke_inner(state: &AppState, cmd: &str, args: Value) -> Result<Val
                     is_rush,
                 }
             };
+            // "test_bench" (the New Order burst) marks the order so filament inventory skips
+            // it; anything else is a manual order.
+            let source = match args.get("source").and_then(|v| v.as_str()) {
+                Some(fp_core::inventory::TEST_BENCH_SOURCE) => fp_core::inventory::TEST_BENCH_SOURCE,
+                _ => "manual",
+            };
             let snap = ledger
-                .create_order_with(resolved_input, opts)
+                .create_order_from(resolved_input, opts, source)
                 .map_err(|e| e.to_string())?;
             serde_json::to_value(snap).map_err(|e| e.to_string())
         }
