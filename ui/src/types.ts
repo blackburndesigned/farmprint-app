@@ -488,6 +488,8 @@ export interface Spool {
   finished_at: string | null;
   /** Last weigh-in or hand count. null = never ("Not weighed yet"). */
   verified_at: string | null;
+  /** How verified_at was set: "weighed", "counted" (a typed total) or "added". Absent on older snapshots. */
+  verified_how?: "weighed" | "counted" | "added" | null;
 }
 
 /** Stock figures for one color, from its spools and the ledger. */
@@ -508,6 +510,8 @@ export interface ColorStock {
   needs_spool_pick: boolean;
   /** Grams the queue still needs (Queued, Staged, Printing; never sample or Test bench). */
   needed_grams: number;
+  /** Grams printed since the color was last weighed or counted (since tracking began when never). */
+  used_since_verified_grams?: number;
   low_stock_grams: number | null;
   spool_tare_grams: number | null;
   spool_net_grams: number | null;
@@ -548,4 +552,28 @@ export interface TransitionRequest {
   failure_reason: string | null;
   failure_note: string | null;
   filament_id?: string | null;
+}
+
+/** One row of the filament ledger (`filament_ledger` command, newest first). */
+export interface FilamentLedgerRow {
+  seq: number;
+  id: string;
+  at: string;
+  kind: "print" | "failed" | "add" | "open" | "weigh" | "correct" | "opening" | string;
+  filament_id: string;
+  /** "" when the grams had no spool to come from. */
+  spool_id: string;
+  /** Signed grams; negative = used. */
+  grams_delta: number;
+  unit_id: string | null;
+  attempt: number | null;
+  order_id: string | null;
+  order_code: string | null;
+  label: string;
+  flow_event_id: string | null;
+  actor_device: string;
+  reversed_at: string | null;
+  reversed_by_event_id: string | null;
+  restored_to_spool_id: string | null;
+  note: string;
 }

@@ -7,6 +7,7 @@ import {
   failedGramsText,
   failedPercentPromptText,
   filamentStockRows,
+  gramsText,
   isPrinterOnlyMove,
   parseFailedPercent,
   localDay,
@@ -114,4 +115,5 @@ check(/\.select\(\)/.test(prompt) && /disabled=\{pct === null\}/.test(prompt), "
   check(localDay("nonsense") === "nonsense", "unreadable dates pass through");
 }
 
+check(gramsText(-1e-13) === "0 g", "float dust never shows as -0 g");
 done();
