@@ -949,6 +949,8 @@ impl ShopLedger {
             }
             tx.commit()?;
         }
+        // Sample colors' grams become one open, Unverified spool each, like an upgrade.
+        crate::inventory::ensure_opening_balances(&self.conn)?;
 
         // Move units the way the floor would, so Flow and the boards show real history.
         let step = |ledger: &mut ShopLedger,
@@ -1106,6 +1108,10 @@ impl ShopLedger {
               AND id NOT IN (SELECT filament_id FROM printer_slots)
               AND id NOT IN (SELECT filament_id FROM printer_feeder_spools)
               AND id NOT IN (SELECT filament_id FROM overstock);
+            DELETE FROM filament_spools WHERE filament_id GLOB 'sample-*'
+              AND filament_id NOT IN (SELECT id FROM filaments);
+            DELETE FROM filament_ledger WHERE filament_id GLOB 'sample-*'
+              AND filament_id NOT IN (SELECT id FROM filaments);
             ",
         )?;
         tx.commit()?;

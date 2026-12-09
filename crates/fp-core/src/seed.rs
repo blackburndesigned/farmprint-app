@@ -95,6 +95,10 @@ pub fn init_schema(conn: &Connection) -> CoreResult<()> {
     add_missing_columns(conn, "filaments", &FILAMENT_VENDOR_COLUMNS)?;
     add_missing_columns(conn, "orders", &ORDER_SHIP_BY_COLUMNS)?;
     add_missing_columns(conn, "products", &PRODUCT_PRICE_MODE_COLUMNS)?;
+    // Filament inventory (2026-12-08): per-color stock settings, nullable; spools and the
+    // ledger in their own tables. Additive, local only. Schema version unchanged (3).
+    add_missing_columns(conn, "filaments", &crate::inventory::FILAMENT_STOCK_COLUMNS)?;
+    crate::inventory::init_tables(conn)?;
     // Printer status history (2026-11-25): one row per status change, for Insights
     // utilization. Additive, local only. Schema version unchanged (3).
     conn.execute_batch(
