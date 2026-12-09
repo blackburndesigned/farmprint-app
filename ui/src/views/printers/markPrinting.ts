@@ -72,4 +72,6 @@ export interface TransitionOptions {
   markPrinting?: boolean;
   /** Print! from the plate view: the parts' plates, positions and turns (plateModel.PrintLayout). */
   layout?: unknown;
+  /** A failure: percent of the parts' filament used (0..100). Unset = ask when it matters. */
+  failedPercent?: number;
 }

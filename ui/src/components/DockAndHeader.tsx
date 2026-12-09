@@ -3,12 +3,12 @@ import "../index.css";
 import { BrandLogo } from "./BrandLogo";
 import { shortcut } from "../platform";
 import { isTypingTarget } from "../uiFeedback";
-import { Archive, Box, ChartColumn, Check, CircleUser, ClipboardList, History, LayoutGrid, Printer, Repeat, Settings, Siren, Truck, TriangleAlert, type LucideIcon } from "lucide-react";
+import { Archive, Box, ChartColumn, Check, CircleUser, ClipboardList, Disc3, History, LayoutGrid, Printer, Repeat, Settings, Siren, Truck, TriangleAlert, type LucideIcon } from "lucide-react";
 import { Icon } from "../icons";
 import { normalizeTab } from "./tabRedirects";
 
 export type DockTab =
-  | "orders" | "andon" | "printers" | "parts" | "overstock"
+  | "orders" | "andon" | "printers" | "parts" | "overstock" | "filament"
   | "flow" | "products" | "ready" | "history"
   | "insights" | "people" | "settings" | "go";
 
@@ -26,6 +26,8 @@ export const DOCK_TABS: DockTabSpec[] = [
   { id: "printers", icon: Printer, label: "Printers", shortcut: shortcut("3") },
   { id: "parts", icon: LayoutGrid, label: "Parts to Print", shortcut: shortcut("4") },
   { id: "overstock", icon: Archive, label: "Overstock", shortcut: shortcut("5") },
+  // Placeholder lucide icon: the custom spool icon is part of the shelf art (Phase 2).
+  { id: "filament", icon: Disc3, label: "Filament", shortcut: shortcut("F", true) },
   { id: "flow", icon: Repeat, label: "Flow", shortcut: shortcut("6") },
   { id: "products", icon: Box, label: "Products", shortcut: shortcut("7") },
   { id: "ready", icon: Truck, label: "Ready to Ship", shortcut: shortcut("8") },
@@ -33,6 +35,9 @@ export const DOCK_TABS: DockTabSpec[] = [
   { id: "insights", icon: ChartColumn, label: "Insights", shortcut: shortcut("0") },
   { id: "people", icon: CircleUser, label: "People", shortcut: shortcut("P", true) },
 ];
+
+/** Tabs on ⌘1–⌘0, in order (tabs with a letter shortcut are not counted). */
+export const DIGIT_TABS: DockTabSpec[] = DOCK_TABS.filter((t) => !!t.shortcut && /\d$/.test(t.shortcut));
 
 export const ORDER_STATUS_PILLS = ["All", "Waiting", "Printing", "Ready to Ship"] as const;
 
@@ -202,9 +207,16 @@ export const TopHeader: React.FC<TopHeaderProps> = ({
         onOpenSettings?.();
         return;
       }
+      if ((e.metaKey || e.ctrlKey) && e.shiftKey && !e.altKey && e.key.toLowerCase() === "f") {
+        if (isTypingTarget(e.target) || isTypingTarget(document.activeElement)) return;
+        e.preventDefault();
+        if (isWall) applyWallMode(false);
+        switchTab("filament");
+        return;
+      }
       if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && /^[0-9]$/.test(e.key)) {
         const idx = e.key === "0" ? 9 : parseInt(e.key, 10) - 1;
-        const target = DOCK_TABS[idx];
+        const target = DIGIT_TABS[idx];
         if (target) {
           e.preventDefault();
           if (isWall) applyWallMode(false);

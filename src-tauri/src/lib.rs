@@ -571,6 +571,15 @@ pub(crate) fn load_unit_meshes(
 }
 
 /// The optional plate view layout sent with Print! (`layout`).
+/// Who did an inventory action (shown in the ledger), from `actor_device`.
+fn inventory_actor(args: &Value) -> String {
+    args.get("actor_device")
+        .or_else(|| args.get("actorDevice"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("Filament")
+        .to_string()
+}
+
 fn layout_arg(args: &Value) -> Result<Option<plate_view::PrintLayout>, String> {
     match args.get("layout") {
         None | Some(Value::Null) => Ok(None),
@@ -1343,9 +1352,19 @@ fn dispatch_invoke_inner(state: &AppState, cmd: &str, args: Value) -> Result<Val
                 let result = print_handoff(state, request, allow_without_slicer, layout_arg(&args)?)?;
                 return serde_json::to_value(result.snapshot).map_err(|e| e.to_string());
             }
+            // A failed print: the percent of the part's filament used, from the failure
+            // prompt (prefilled 100%). Missing = the inventory setting (skipping = 100%).
+            let failed_percent = args
+                .get("failed_percent")
+                .or_else(|| args.get("failedPercent"))
+                .and_then(|v| v.as_f64());
+            let opts = fp_core::inventory::InventoryOpts {
+                failed_percent,
+                ..Default::default()
+            };
             let mut ledger = state.ledger.lock().map_err(|e| e.to_string())?;
             let snap = ledger
-                .transition_units(request)
+                .transition_units_with(request, &opts)
                 .map_err(|e| e.to_string())?;
             serde_json::to_value(snap).map_err(|e| e.to_string())
         }
@@ -2258,6 +2277,85 @@ fn dispatch_invoke_inner(state: &AppState, cmd: &str, args: Value) -> Result<Val
                 .pull_from_overstock(overstock_id, unit_id, actor_device)
                 .map_err(|e| e.to_string())?;
             serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
+        // Filament inventory (local only; nothing here is published or synced).
+        "add_spool" => {
+            let input: fp_core::inventory::AddSpoolInput =
+                serde_json::from_value(args.get("input").cloned().unwrap_or_else(|| args.clone()))
+                    .map_err(|e| e.to_string())?;
+            let mut ledger = state.ledger.lock().map_err(|e| e.to_string())?;
+            let snap = ledger
+                .add_spool(&input, &inventory_actor(&args))
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
+        "open_spool" | "finish_spool" => {
+            let spool_id = args
+                .get("spool_id")
+                .or_else(|| args.get("spoolId"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let mut ledger = state.ledger.lock().map_err(|e| e.to_string())?;
+            let snap = if cmd == "open_spool" {
+                ledger.open_spool(spool_id, &inventory_actor(&args))
+            } else {
+                ledger.finish_spool(spool_id, &inventory_actor(&args))
+            }
+            .map_err(|e| e.to_string())?;
+            serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
+        "weigh_spool" => {
+            let spool_id = args
+                .get("spool_id")
+                .or_else(|| args.get("spoolId"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            let scale = args
+                .get("scale_grams")
+                .or_else(|| args.get("scaleGrams"))
+                .and_then(|v| v.as_f64())
+                .ok_or_else(|| "Enter the scale reading in grams.".to_string())?;
+            let tare = args
+                .get("tare_grams")
+                .or_else(|| args.get("tareGrams"))
+                .and_then(|v| v.as_f64());
+            let mut ledger = state.ledger.lock().map_err(|e| e.to_string())?;
+            let snap = ledger
+                .weigh_spool(spool_id, scale, tare, &inventory_actor(&args))
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
+        "filament_ledger" => {
+            let filament_id = args
+                .get("filament_id")
+                .or_else(|| args.get("filamentId"))
+                .and_then(|v| v.as_str());
+            let limit = args.get("limit").and_then(|v| v.as_i64()).unwrap_or(50);
+            let offset = args.get("offset").and_then(|v| v.as_i64()).unwrap_or(0);
+            let ledger = state.ledger.lock().map_err(|e| e.to_string())?;
+            let rows = ledger
+                .filament_ledger(filament_id, limit, offset)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(rows).map_err(|e| e.to_string())
+        }
+        "reconcile_inventory" => {
+            let ledger = state.ledger.lock().map_err(|e| e.to_string())?;
+            let issues = ledger.reconcile_inventory().map_err(|e| e.to_string())?;
+            serde_json::to_value(issues).map_err(|e| e.to_string())
+        }
+        "get_inventory_settings" => {
+            let ledger = state.ledger.lock().map_err(|e| e.to_string())?;
+            let s = ledger.inventory_settings().map_err(|e| e.to_string())?;
+            serde_json::to_value(s).map_err(|e| e.to_string())
+        }
+        "set_inventory_settings" => {
+            let s: fp_core::inventory::InventorySettings = serde_json::from_value(
+                args.get("settings").cloned().unwrap_or_else(|| args.clone()),
+            )
+            .map_err(|e| e.to_string())?;
+            let mut ledger = state.ledger.lock().map_err(|e| e.to_string())?;
+            let s = ledger.set_inventory_settings(s).map_err(|e| e.to_string())?;
+            serde_json::to_value(s).map_err(|e| e.to_string())
         }
         "get_shop_settings" => {
             let ledger = state.ledger.lock().map_err(|e| e.to_string())?;
@@ -3716,5 +3814,103 @@ mod mark_printing_tests {
             assert_eq!(u["plate_job_id"].as_str(), Some(job.as_str()));
         }
         let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[cfg(test)]
+mod inventory_command_tests {
+    use super::{dispatch_invoke, AppState};
+    use fp_core::ShopLedger;
+    use serde_json::{json, Value};
+    use std::sync::Mutex;
+
+    fn state() -> (AppState, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!(
+            "fp-inventory-cmd-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = AppState {
+            ledger: Mutex::new(ShopLedger::open_in_memory().unwrap()),
+            tracker_root: dir.clone(),
+            ui_dist_dir: dir.clone(),
+            ui_public_dir: dir.clone(),
+            data_dir: dir.clone(),
+            open_error: None,
+        };
+        (state, dir)
+    }
+
+    fn red(snap: &Value) -> f64 {
+        snap["filaments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["id"] == "fil-demo-red")
+            .unwrap()["grams_remaining"]
+            .as_f64()
+            .unwrap()
+    }
+
+    #[test]
+    fn failed_percent_reaches_the_ledger_and_new_colors_start_blank() {
+        let (state, dir) = state();
+        let req = |to: &str, fail: bool| {
+            json!({
+                "unit_ids": ["unit-demo-1-base"], "to_state": to, "printer_id": "prn-demo-2",
+                "actor_device": "Test", "source_surface": "Test", "action_label": "Test",
+                "failure_reason": if fail { json!("Spaghetti") } else { Value::Null }, "failure_note": null,
+            })
+        };
+        dispatch_invoke(&state, "transition_units", json!({ "request": req("Printing", false), "skip_slicer": true })).unwrap();
+        let snap = dispatch_invoke(&state, "transition_units", json!({ "request": req("Queued", true), "failed_percent": 30.0 })).unwrap();
+        assert!((red(&snap) - 897.0).abs() < 1e-9, "30% of 10 g");
+        let rows = dispatch_invoke(&state, "filament_ledger", json!({ "filament_id": "fil-demo-red" })).unwrap();
+        assert_eq!(rows[0]["kind"], "failed");
+        assert!(dispatch_invoke(&state, "reconcile_inventory", json!({})).unwrap().as_array().unwrap().is_empty());
+
+        // add_filament_swatch with blank cost and grams: 0 and 0, no spool.
+        let snap = dispatch_invoke(&state, "add_filament_swatch", json!({ "name": "Teal", "brand": "Example Brand", "material": "PLA", "hex": "#00AAAA" })).unwrap();
+        let teal = snap["filaments"].as_array().unwrap().iter().find(|f| f["name"] == "Teal").unwrap().clone();
+        assert_eq!(teal["cost_per_kg"].as_f64(), Some(0.0));
+        assert_eq!(teal["grams_remaining"].as_f64(), Some(0.0));
+        // Add a sealed spool, then open it.
+        let snap = dispatch_invoke(&state, "add_spool", json!({ "input": { "filament_id": teal["id"], "initial_grams": 1000.0, "sealed": true } })).unwrap();
+        let spool = snap["inventory"]["spools"].as_array().unwrap().iter().find(|s| s["filament_id"] == teal["id"]).unwrap().clone();
+        assert_eq!(spool["state"], "sealed");
+        let snap = dispatch_invoke(&state, "open_spool", json!({ "spoolId": spool["id"] })).unwrap();
+        let spool = snap["inventory"]["spools"].as_array().unwrap().iter().find(|s| s["filament_id"] == teal["id"]).unwrap().clone();
+        assert_eq!(spool["state"], "open");
+        let s = dispatch_invoke(&state, "get_inventory_settings", json!({})).unwrap();
+        assert_eq!(s["failed_print_percent"].as_f64(), Some(100.0));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_bench_source_is_kept_and_anything_else_is_manual() {
+        let (state, dir) = state();
+        let base = json!({ "customerName": "Pat Example", "customerEmail": "", "productId": "prod-demo-widget", "quantity": 1 });
+        let mut bench = base.clone();
+        bench["source"] = json!("test_bench");
+        let mut other = base.clone();
+        other["source"] = json!("website");
+        let before = dispatch_invoke(&state, "get_shop_snapshot", json!({})).unwrap();
+        let ids: Vec<String> = before["orders"].as_array().unwrap().iter().map(|o| o["id"].as_str().unwrap().to_string()).collect();
+        dispatch_invoke(&state, "create_order", bench).unwrap();
+        let snap = dispatch_invoke(&state, "create_order", other).unwrap();
+        let mut sources: Vec<String> = snap["orders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|o| !ids.contains(&o["id"].as_str().unwrap().to_string()))
+            .map(|o| o["source"].as_str().unwrap().to_string())
+            .collect();
+        sources.sort();
+        assert_eq!(sources, ["manual", "test_bench"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
