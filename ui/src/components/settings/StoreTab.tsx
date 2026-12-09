@@ -5,6 +5,7 @@ import { Check, NumField, Row, Section, type Setter, caption, copyText, inputSty
 import { PublishCatalogSection, ShopAccountSection } from "./StoreAccountSections";
 import { X } from "lucide-react";
 import { Icon } from "../../icons";
+import { DEV_BUILD } from "../../devTools";
 
 // --- Store (link, shop connection, catalog, orders, shipping, boxes) ---
 
@@ -268,13 +269,15 @@ export const StoreTab: React.FC<{
           onChange={(v) => patch({ store_ingest_claim_enabled: v })}
         />
       </Section>
-      <Section title="Test bench" footer="Shows the Test bench tools in New Order (split a quantity into many qty-1 orders). Off by default.">
-        <Check
-          label="Show Test bench in New Order"
-          checked={!!settings.test_bench_enabled}
-          onChange={(v) => patch({ test_bench_enabled: v })}
-        />
-      </Section>
+      {DEV_BUILD && (
+        <Section title="Test bench" footer="Shows the Test bench tools in New Order (split a quantity into many qty-1 orders). Off by default.">
+          <Check
+            label="Show Test bench in New Order"
+            checked={!!settings.test_bench_enabled}
+            onChange={(v) => patch({ test_bench_enabled: v })}
+          />
+        </Section>
+      )}
       <PublishCatalogSection persist={persist} settingsKey={JSON.stringify(settings)} />
       <Section
         title="Catalog"
