@@ -6,13 +6,50 @@ stock is never published or synced.
 
 ## The Filament page
 
-- A new **Filament** tab (⇧⌘F) after Overstock lists every color with its brand and line,
-  the grams on hand and its spools ("1 open, 1 sealed").
-- **Spools** shows each roll: open spools with their grams left and **Mark finished**,
-  sealed spools with **Open**.
-- **+ Add spool** adds a roll to a color: its filament grams, and optionally the empty
-  spool's weight and the price. Untick **Still sealed** for a roll that's already open.
-- Colors that were counted by hand before this release show **Not weighed yet**.
+- A new **Filament** tab (⇧⌘F) after Overstock, with a spool icon, shows every color as a
+  spool standing on a wire rack, with its name, brand and line, and grams on a label on the
+  shelf edge. Sealed spares stand behind the open spool.
+- **Group by** Material, Brand or Vendor, and **Comfortable** or **Compact** spools.
+- **Rack | List** switches to a plain table with the same figures. The choice is remembered.
+- Arrow keys move between spools; Enter or a click opens the side panel; Esc closes it.
+
+## The side panel
+
+Click a spool to see it face-on, with:
+- **About 520 g** on hand, the margin ("± 10 g"), and when it was last checked: "Weighed 3
+  days ago", "Counted by hand", "Added today" or **Not weighed yet**.
+- How many more of each product it covers ("about 6 more Desk Trays"), counting only
+  products whose parts in this color have weights.
+- What the queue still needs.
+- Each spool with **Open**, **Weigh…** and **Mark finished**, and **+ Add spool**.
+- **Levels**: the color's low-stock level (blank uses the shop's), the empty spool's weight
+  and the usual roll size. Blank means unknown.
+- Recent history: prints, failed prints, weigh-ins and spools added, with undone ones struck
+  through.
+
+## Weigh and Add spool
+
+- **Weigh…** asks for the scale reading of spool and filament and the empty spool's weight
+  (filled in once known). Before saving it shows the filament left and how far that is from
+  what FarmPrint expected, for example "About 600 g of filament. That's about 40 g less than
+  FarmPrint expected (640 g)."
+- **+ Add spool** adds a roll: its filament grams, and optionally the empty spool's weight
+  and the price. Untick **Still sealed** for a roll that's already open and type the grams left.
+
+## Low, Short and Out
+
+- **Low**: on hand is under the low-stock level (the color's, else the shop's 200 g), or will
+  be once the queue prints.
+- **Short 140 g**: the queue needs more than is on hand, after the margin.
+- **Out**: nothing on hand.
+- Pills show on the rack, the list, the Filament Library sheet and Parts to Print color group
+  headers (By Color). The Filament tab's badge counts colors that are Low, Short or Out.
+- Colors with no spools are **Not tracked** and never show a pill.
+
+## Filament Library
+
+The library sheet stays the quick add-and-pick sheet. It shows the same pills, and **Open
+Filament shelf** goes to the Filament page.
 
 ## First start after the update
 
@@ -51,7 +88,9 @@ and blank means unknown.
 
 ## Test bench orders
 
-Orders made by the Test bench burst in New Order are saved with the source `test_bench`.
+The Test bench tools (the Settings switch and the burst in New Order) are now in dev builds
+only, even when the setting was saved on. Orders the burst makes are saved with the source
+`test_bench`.
 They behave like manual orders everywhere (price, labels, Insights, editing) except stock,
 and the order detail shows "manual (Test bench)".
 
@@ -60,4 +99,7 @@ and the order detail shows "manual (Test bench)".
 - New local tables `filament_spools` and `filament_ledger`, three optional columns on
   `filaments`, and the `inventory` settings key. The database upgrades in place and the
   shop schema stays at 3.
-- Low-stock warnings, the stock strip at Print!, and the spool shelf come in later releases.
+- One more command, `set_filament_stock_levels`. The snapshot also says how each spool was
+  last checked and how much printed since.
+- The stock strip at Print!, the New Order check, Order soon and run-out dates come in a
+  later release.
