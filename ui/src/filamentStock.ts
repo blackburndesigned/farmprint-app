@@ -1,7 +1,7 @@
-// Filament inventory, Phase 1: the plain figures and copy for the Filament list page and the
-// failed-print prompt. Pure functions, so `scripts/tests` can check them. No warnings here
-// (low stock, short, print-time notes come in a later phase).
-import type { ColorStock, FilamentSwatch, InventorySnapshot, PartUnit, ShopSnapshot, Spool } from "./types";
+// Filament inventory: the plain figures and copy for the Filament page (list rows, the spool
+// pick, Weigh and history lines) and the failed-print prompt. Pure functions, so `scripts/tests`
+// can check them. Stock status (Low, Short, Out) is worked out in filamentTileBuilder.ts.
+import type { ColorStock, FilamentLedgerRow, FilamentSwatch, InventorySnapshot, PartUnit, ShopSnapshot, Spool } from "./types";
 
 export interface FilamentStockRow {
   filament: FilamentSwatch;
@@ -26,7 +26,7 @@ export function localDay(iso: string): string {
 }
 
 export function gramsText(g: number): string {
-  const r = Math.round(g);
+  const r = Math.round(g) || 0; // never "-0 g"
   return `${r.toLocaleString("en-US")} g`;
 }
 
@@ -153,4 +153,50 @@ export function isPrinterOnlyMove(units: PartUnit[], unitIds: string[]): boolean
   const ids = new Set(unitIds);
   const picked = units.filter((u) => ids.has(u.id));
   return picked.length > 0 && picked.every((u) => u.state === "Printing" || u.state === "Staged");
+}
+
+// ---- Weigh and history (Phase 2 inspector) ----------------------------------------------
+
+/** Parses a grams field: blank → null (unknown), otherwise a finite number ≥ 0, else NaN (refused). */
+export function parseGramsField(raw: string): number | null {
+  const t = raw.trim().replace(/\s*g$/i, "").replace(/,/g, "");
+  if (t === "") return null;
+  if (!/^\d+(\.\d+)?$|^\.\d+$/.test(t)) return NaN;
+  return Number(t);
+}
+
+export interface WeighPreview {
+  /** Net filament grams (scale − empty spool), or null until both are known. */
+  net: number | null;
+  /** Sentence shown before saving, or an instruction. */
+  text: string;
+  ok: boolean;
+}
+
+/** Live preview for Weigh: net = scale − tare, and how far that is from the expected grams. */
+export function weighPreview(scaleRaw: string, tareRaw: string, expected: number): WeighPreview {
+  const scale = parseGramsField(scaleRaw);
+  const tare = parseGramsField(tareRaw);
+  if (scale === null) return { net: null, text: "Put the spool on the scale and type the reading.", ok: false };
+  if (Number.isNaN(scale) || (tare !== null && Number.isNaN(tare))) return { net: null, text: "Type grams as a number.", ok: false };
+  if (tare === null) return { net: null, text: "Type the empty spool's weight once. It's kept for next time.", ok: false };
+  if (tare > scale) return { net: null, text: "The empty spool weighs more than the reading.", ok: false };
+  const net = scale - tare;
+  const diff = Math.round(net - expected);
+  const drift =
+    diff === 0
+      ? "That matches what FarmPrint expected."
+      : `That's about ${gramsText(Math.abs(diff))} ${diff < 0 ? "less" : "more"} than FarmPrint expected (${gramsText(expected)}).`;
+  return { net, text: `About ${gramsText(net)} of filament. ${drift}`, ok: true };
+}
+
+/** One history line: "Order FP-1 · Desk Tray · Lid", "Weighed", … with signed grams. */
+export function ledgerRowText(r: Pick<FilamentLedgerRow, "kind" | "label" | "grams_delta" | "reversed_at">): { what: string; grams: string } {
+  const g = Math.round(r.grams_delta);
+  const grams = g === 0 ? "0 g" : `${g > 0 ? "+" : "−"}${Math.abs(g).toLocaleString("en-US")} g`;
+  const kindText: Record<string, string> = { failed: "Failed print", print: "Printed", opening: "Opening balance", weigh: "Weighed", add: "Added a spool", open: "Opened a spool", correct: "Corrected" };
+  let what = r.label || kindText[r.kind] || r.kind;
+  if (r.kind === "failed" && r.label && !/^failed/i.test(r.label)) what = `Failed print · ${r.label}`;
+  if (r.reversed_at) what += " (undone)";
+  return { what, grams };
 }
