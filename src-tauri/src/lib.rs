@@ -2116,14 +2116,15 @@ fn dispatch_invoke_inner(state: &AppState, cmd: &str, args: Value) -> Result<Val
                 .and_then(|v| v.as_str())
                 .unwrap_or("#FF8D28")
                 .to_string();
+            // Blank means unknown (0). Never invent a cost or a stock count.
             let cost_per_kg = args
                 .get("cost_per_kg")
                 .and_then(|v| v.as_f64())
-                .unwrap_or(22.99);
+                .unwrap_or(0.0);
             let grams_remaining = args
                 .get("grams_remaining")
                 .and_then(|v| v.as_f64())
-                .unwrap_or(1000.0);
+                .unwrap_or(0.0);
             let vendor = args
                 .get("vendor")
                 .and_then(|v| v.as_str())

@@ -1,8 +1,6 @@
 // Inline "Add Filament" form on the New Order / Edit Order picker: blank cost and
 // spool weight, a name is required, and a saved swatch is assigned to the selected parts.
 import {
-  LIBRARY_COST_DEFAULT,
-  LIBRARY_GRAMS_DEFAULT,
   LIBRARY_SWATCH_DEFAULTS,
   ORDER_SWATCH_DEFAULTS,
   addedFilament,
@@ -28,7 +26,7 @@ const swatch = (id: string, name: string, extra: Partial<FilamentSwatch> = {}): 
 
 check(ORDER_SWATCH_DEFAULTS.costPerKg === "" && ORDER_SWATCH_DEFAULTS.gramsRemaining === "", "order form starts with blank cost and spool grams");
 check(ORDER_SWATCH_DEFAULTS.name === "" && ORDER_SWATCH_DEFAULTS.brand === "" && ORDER_SWATCH_DEFAULTS.vendor === "" && ORDER_SWATCH_DEFAULTS.material === "", "order form only pre-fills the color");
-check(LIBRARY_SWATCH_DEFAULTS.costPerKg === String(LIBRARY_COST_DEFAULT) && LIBRARY_SWATCH_DEFAULTS.gramsRemaining === String(LIBRARY_GRAMS_DEFAULT), "library form still pre-fills cost and grams");
+check(LIBRARY_SWATCH_DEFAULTS.costPerKg === "" && LIBRARY_SWATCH_DEFAULTS.gramsRemaining === "", "library form starts with blank cost and grams too (blank means unknown)");
 
 const blankOrder = swatchInvokeArgs(ORDER_SWATCH_DEFAULTS, "order");
 check(blankOrder.cost_per_kg === 0 && blankOrder.grams_remaining === 0, "blank order fields are sent as 0, not the library prefills");
@@ -45,7 +43,10 @@ check(swatchInvokeArgs({ ...ORDER_SWATCH_DEFAULTS, costPerKg: "0", gramsRemainin
 check(swatchInvokeArgs({ ...ORDER_SWATCH_DEFAULTS, costPerKg: "abc", gramsRemaining: "nope" }, "order").grams_remaining === 0, "invalid order numbers become 0");
 
 const libBlank = swatchInvokeArgs({ ...LIBRARY_SWATCH_DEFAULTS, costPerKg: "", gramsRemaining: "" }, "library");
-check(libBlank.cost_per_kg === LIBRARY_COST_DEFAULT && libBlank.grams_remaining === LIBRARY_GRAMS_DEFAULT, "library form still falls back to its prefills when fields are cleared");
+check(libBlank.cost_per_kg === 0 && libBlank.grams_remaining === 0, "blank library fields are sent as 0 (unknown), never 22.99 per kg or 1000 g");
+const libTyped = swatchInvokeArgs({ ...LIBRARY_SWATCH_DEFAULTS, costPerKg: "19.5", gramsRemaining: "640" }, "library");
+check(libTyped.cost_per_kg === 19.5 && libTyped.grams_remaining === 640, "typed library cost and grams are kept");
+check(swatchInvokeArgs({ ...LIBRARY_SWATCH_DEFAULTS, costPerKg: "-3", gramsRemaining: "-10" }, "library").grams_remaining === 0, "negative numbers are not stock");
 
 check(!isFilamentNameValid("") && !isFilamentNameValid("   ") && !isFilamentNameValid("\n\t"), "name is required (blank or whitespace is not enough)");
 check(isFilamentNameValid("Ocean") && isFilamentNameValid("  Ocean  "), "a non-blank name is enough to save");
