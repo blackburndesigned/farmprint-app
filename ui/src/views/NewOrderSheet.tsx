@@ -23,6 +23,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { askConfirm, notifyError } from "../uiFeedback";
 import { invoke } from "../tauriInvoke";
 import { useShopSettings } from "../settingsStore";
+import { DEV_BUILD } from "../devTools";
 import { CatalogPart, FilamentSwatch, Order, Product, ShopSnapshot } from "../types";
 import { PartThumb, ProductCompositeThumb } from "../partThumbnails";
 import { isPictureOnlyCatalogPart, previewColorsForProduct, previewCompositeParts } from "../previewColors";
@@ -149,7 +150,9 @@ export const NewOrderSheet: React.FC<{
     };
   });
 
-  const testBenchEnabled = !!useShopSettings().test_bench_enabled && !isEdit;
+  // The settings hook is read on its own so the dev check can't skip it.
+  const testBenchSetting = !!useShopSettings().test_bench_enabled;
+  const testBenchEnabled = DEV_BUILD && testBenchSetting && !isEdit;
   const [step, setStep] = useState<"pickProduct" | "configure">(initial.lines.length ? "configure" : "pickProduct");
   const [draftLines, setDraftLines] = useState<DraftLine[]>(initial.lines);
   const [activeLineId, setActiveLineId] = useState<string | null>(initial.lines[0]?.id ?? null);
