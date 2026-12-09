@@ -3,6 +3,7 @@ pub mod clearance;
 pub mod delta;
 pub mod feeders;
 pub mod insights;
+pub mod inventory;
 pub mod line_parts;
 pub mod models;
 pub mod order_edit;
@@ -287,6 +288,9 @@ impl ShopLedger {
     /// (see `merge_duplicate_filaments`).
     fn normalize_shop_data(conn: &Connection) -> CoreResult<()> {
         Self::prune_unprinted_queued_units(conn, "FarmPrint", "Startup check")?;
+        // Filament inventory: settings written once, and each color's typed count becomes
+        // one open, Unverified spool (first open after upgrade; no-op afterwards).
+        inventory::ensure_opening_balances(conn)?;
         Ok(())
     }
 
@@ -524,6 +528,8 @@ impl ShopLedger {
                     "UPDATE overstock SET filament_id = ?1 WHERE filament_id = ?2",
                     params![canon, dup],
                 )?;
+                // Spools and their history follow the color they really are.
+                inventory::merge_color(&tx, dup, canon)?;
                 tx.execute("DELETE FROM filaments WHERE id = ?1", params![dup])?;
             }
         }
@@ -558,6 +564,8 @@ impl ShopLedger {
             DELETE FROM catalog_parts;
             DELETE FROM products;
             DELETE FROM filaments;
+            DELETE FROM filament_spools;
+            DELETE FROM filament_ledger;
             ",
         )?;
         if demo_seed_enabled() {
@@ -599,6 +607,8 @@ impl ShopLedger {
             DELETE FROM catalog_parts;
             DELETE FROM products;
             DELETE FROM filaments;
+            DELETE FROM filament_spools;
+            DELETE FROM filament_ledger;
             DELETE FROM shop_settings;
             ",
         )?;
@@ -688,6 +698,7 @@ impl ShopLedger {
             overstock,
             flow_events,
             price_modes: self.load_price_modes()?,
+            inventory: inventory::load_snapshot(&self.conn)?,
         })
     }
 
@@ -716,7 +727,18 @@ impl ShopLedger {
         Ok(out)
     }
 
-    pub fn transition_units(&mut self, mut req: TransitionRequest) -> CoreResult<ShopSnapshot> {
+    pub fn transition_units(&mut self, req: TransitionRequest) -> CoreResult<ShopSnapshot> {
+        self.transition_units_with(req, &inventory::InventoryOpts::default())
+    }
+
+    /// `transition_units` with inventory options: the failed-print percent the user gave,
+    /// or no deduction at all (the overstock pull). Every unit's move posts its ledger rows
+    /// in the same transaction (see `inventory::on_transition`).
+    pub fn transition_units_with(
+        &mut self,
+        mut req: TransitionRequest,
+        opts: &inventory::InventoryOpts,
+    ) -> CoreResult<ShopSnapshot> {
         // Each unit moves once per action, even if the request names it twice.
         let mut seen = std::collections::HashSet::new();
         req.unit_ids.retain(|id| seen.insert(id.clone()));
@@ -926,6 +948,7 @@ impl ShopLedger {
             } else {
                 0
             };
+            let flow_event_id = Uuid::new_v4().to_string();
 
             tx.execute(
                 "INSERT INTO flow_events (
@@ -942,7 +965,7 @@ impl ShopLedger {
                     ?26, ?27, ?28, ?29, ?30
                 )",
                 params![
-                    Uuid::new_v4().to_string(),
+                    flow_event_id,
                     now,
                     kind,
                     order_id,
@@ -973,6 +996,26 @@ impl ShopLedger {
                     reprints,
                     prev_plate_job
                 ],
+            )?;
+            inventory::on_transition(
+                &tx,
+                &inventory::TransitionHook {
+                    unit_id,
+                    order_id: &order_id,
+                    order_code: &order_code,
+                    label: &format!("Order {order_code} · {product_name} · {part_name}"),
+                    part_id: &part_id,
+                    prev_filament_id: &prev_filament_id,
+                    filament_id: &filament_id,
+                    from_state: &from_state,
+                    to_state: &effective_state,
+                    is_failed,
+                    attempt: reprints,
+                    flow_event_id: &flow_event_id,
+                    actor_device: &req.actor_device,
+                    opts,
+                },
+                &now,
             )?;
         }
 
@@ -1136,6 +1179,7 @@ impl ShopLedger {
                     .optional()?,
                 None => None,
             };
+            let undo_event_id = Uuid::new_v4().to_string();
             tx.execute(
                 "INSERT INTO flow_events (
                     id, created_at, kind, order_id, order_code, customer_name, line_id, item_label,
@@ -1149,7 +1193,7 @@ impl ShopLedger {
                     'Undo: ' || action_label, NULL, NULL, 0, 0, ?7
                 FROM flow_events WHERE id = ?8",
                 params![
-                    Uuid::new_v4().to_string(),
+                    undo_event_id,
                     now,
                     from_state,
                     printer,
@@ -1159,6 +1203,9 @@ impl ShopLedger {
                     ev_id
                 ],
             )?;
+            // Filament: reverse exactly the rows this event posted and re-post what it
+            // reversed. Already-reversed rows are never touched, so this happens once.
+            inventory::undo_event(&tx, ev_id, &undo_event_id, actor_device, &now)?;
             restored += 1;
         }
 
@@ -1259,6 +1306,7 @@ impl ShopLedger {
             params![now, order_id],
         )?;
         let state = state.unwrap_or_default();
+        let change_event_id = Uuid::new_v4().to_string();
         tx.execute(
             "INSERT INTO flow_events (
                 id, created_at, kind, order_id, order_code, customer_name, line_id, item_label,
@@ -1268,7 +1316,7 @@ impl ShopLedger {
             ) VALUES (?1, ?2, 'FilamentChanged', ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15, ?16,
                       'Part · Filament', 'Changed Filament', ?17, 0, 0)",
             params![
-                Uuid::new_v4().to_string(),
+                change_event_id,
                 now,
                 order_id,
                 order_code,
@@ -1286,6 +1334,15 @@ impl ShopLedger {
                 actor_device,
                 format!("{old_name} → {fil_name}"),
             ],
+        )?;
+        // Filament already posted for this part was really the new color: it moves there.
+        inventory::recolor(
+            &tx,
+            unit_id,
+            filament_id,
+            Some(&change_event_id),
+            actor_device,
+            &now,
         )?;
         tx.commit()?;
         self.snapshot()
@@ -1448,6 +1505,23 @@ impl ShopLedger {
         input: CreateOrderInput,
         opts: line_parts::LineOptions,
     ) -> CoreResult<ShopSnapshot> {
+        self.create_order_from(input, opts, "manual")
+    }
+
+    /// `create_order_with` for a given `orders.source`: `"manual"` (New Order) or
+    /// `inventory::TEST_BENCH_SOURCE` (the Test bench burst). A Test bench order behaves like
+    /// a manual one everywhere except filament inventory, which ignores it.
+    pub fn create_order_from(
+        &mut self,
+        input: CreateOrderInput,
+        opts: line_parts::LineOptions,
+        source: &str,
+    ) -> CoreResult<ShopSnapshot> {
+        if source != "manual" && source != inventory::TEST_BENCH_SOURCE {
+            return Err(CoreError::Validation(format!(
+                "Unknown order source {source}"
+            )));
+        }
         line_parts::check_not_empty(opts.included_part_ids.as_deref())?;
         line_parts::check_price(opts.unit_price_cents)?;
         let now = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
@@ -1505,8 +1579,8 @@ impl ShopLedger {
 
         self.conn.execute(
             "INSERT INTO orders (id, order_code, customer_name, customer_email, source, is_rush, is_on_hold, notes, shipping_charged_cents, shipping_cost_cents, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, 'manual', ?5, 0, '', ?7, ?8, ?6, ?6)",
-            params![oid, code, input.customer_name, input.customer_email, if input.is_rush { 1 } else { 0 }, now, shipping_charged_cents, shipping_cost_cents],
+             VALUES (?1, ?2, ?3, ?4, ?9, ?5, 0, '', ?7, ?8, ?6, ?6)",
+            params![oid, code, input.customer_name, input.customer_email, if input.is_rush { 1 } else { 0 }, now, shipping_charged_cents, shipping_cost_cents, source],
         )?;
 
         let included_json = line_parts::included_json(included.as_deref());
@@ -2065,10 +2139,17 @@ impl ShopLedger {
                 material.trim(),
                 clean_hex,
                 cost_per_kg,
-                grams_remaining,
+                0.0,
                 vendor
             ],
         )?;
+        // Grams typed for a new color are a hand count: its first open spool. Blank (0)
+        // means unknown, so the color starts Not tracked.
+        if grams_remaining > 0.0 {
+            let tx = self.conn.transaction()?;
+            inventory::correct_color_total(&tx, &id, grams_remaining, "FarmPrint")?;
+            tx.commit()?;
+        }
         self.snapshot()
     }
 
@@ -2131,6 +2212,8 @@ impl ShopLedger {
             "DELETE FROM printer_feeder_spools WHERE filament_id = ?1",
             params![filament_id],
         )?;
+        // Its spools go with it; its ledger rows stay as history (they carry their labels).
+        inventory::forget_color_spools(&tx, filament_id)?;
         tx.execute("DELETE FROM filaments WHERE id = ?1", params![filament_id])?;
         tx.commit()?;
         self.snapshot()
@@ -3149,10 +3232,11 @@ impl ShopLedger {
             )?;
         }
         if let Some(v) = grams_remaining {
-            self.conn.execute(
-                "UPDATE filaments SET grams_remaining = ?1 WHERE id = ?2",
-                params![v, filament_id],
-            )?;
+            // A typed total is a hand count: it becomes a correction on the color's spools
+            // (or its first spool), never a silent overwrite of the ledger's figure.
+            let tx = self.conn.transaction()?;
+            inventory::correct_color_total(&tx, filament_id, v, "FarmPrint")?;
+            tx.commit()?;
         }
         if let Some(v) = vendor {
             let vendor = store_vendor(Some(v), &self.existing_filament_vendors(Some(filament_id))?);
@@ -3201,17 +3285,25 @@ impl ShopLedger {
         actor_device: &str,
     ) -> CoreResult<ShopSnapshot> {
         self.adjust_overstock(overstock_id, -1)?;
-        self.transition_units(TransitionRequest {
-            unit_ids: vec![unit_id.to_string()],
-            to_state: "Ready".to_string(),
-            printer_id: None,
-            actor_device: actor_device.to_string(),
-            source_surface: "Overstock Shelf".to_string(),
-            action_label: "Pulled from Overstock -> Ready".to_string(),
-            failure_reason: None,
-            failure_note: None,
-            filament_id: None,
-        })
+        // Already printed (it sat on the shelf): no filament is used now.
+        let opts = inventory::InventoryOpts {
+            skip_inventory: true,
+            ..Default::default()
+        };
+        self.transition_units_with(
+            TransitionRequest {
+                unit_ids: vec![unit_id.to_string()],
+                to_state: "Ready".to_string(),
+                printer_id: None,
+                actor_device: actor_device.to_string(),
+                source_surface: "Overstock Shelf".to_string(),
+                action_label: "Pulled from Overstock -> Ready".to_string(),
+                failure_reason: None,
+                failure_note: None,
+                filament_id: None,
+            },
+            &opts,
+        )
     }
 
     pub fn clear_flow_events(&mut self) -> CoreResult<ShopSnapshot> {

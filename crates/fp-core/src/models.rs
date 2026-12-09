@@ -773,6 +773,10 @@ pub struct ShopSnapshot {
     /// Products not listed are Fixed (one blanket price). Additive field (2026-12-04).
     #[serde(default)]
     pub price_modes: HashMap<String, String>,
+    /// Filament inventory (spools, per-color stock, settings). Local only: never published
+    /// or synced. Additive field (2026-12-08).
+    #[serde(default)]
+    pub inventory: crate::inventory::InventorySnapshot,
 }
 
 /// What still uses a filament swatch (see `ShopLedger::filament_usage`).
