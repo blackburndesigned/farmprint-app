@@ -50,6 +50,9 @@ import { KittingPickerModal } from "./views/modals/KittingPickerModal";
 import { PeopleView, SettingsModal } from "./components/SettingsAndPeopleViews";
 import { InsightsView } from "./views/insights/InsightsView";
 import { ConfirmHost, askConfirm, useBannerBus } from "./uiFeedback";
+import { FilamentView } from "./views/filament/FilamentView";
+import { FailedPercentHost, askFailedPercent } from "./views/filament/FailedPercentPrompt";
+import { unitsUsingFilamentOnFailure } from "./filamentStock";
 import { type PendingPrintPick, PrinterPickModal } from "./views/printers/PrinterPickModal";
 import { type TransitionOptions, canConfirmPick, confirmedPickRequest, transitionArgs } from "./views/printers/markPrinting";
 
@@ -183,6 +186,11 @@ export default function App() {
   const [plateView, setPlateView] = useState<PendingPrintPick | null>(null);
   const runTransition = async (req: TransitionRequest, opts?: TransitionOptions) => {
     const o: TransitionOptions = opts && typeof opts === "object" ? opts : {};
+    // STOCK STRIP HOOK (filament inventory, Phase 3; nothing is shown in Phase 1). The strip
+    // ("Enough Red for this print" / "short about 40 g") renders in PrinterPickModal for
+    // `pendingPrint.req`. Show it for a new print; hide it for a printer-only move (every unit
+    // is already Printing or Staged and only the printer changes, e.g. the Printers lane
+    // "Assign…/Move…" menu). See `stockStripShows` in filamentStock.ts.
     if (!o.confirmed && req.to_state === "Printing" && !req.failure_reason) {
       // Never preselect a printer id that doesn't exist in this shop.
       const known = snapshot.printers.some((p) => p.id === req.printer_id);
@@ -191,11 +199,17 @@ export default function App() {
       setPendingPrint({ req, printerId: known ? req.printer_id || "" : "", mode: o.markPrinting ? "mark" : "print", stagedOnPrinter });
       return;
     }
+    // A failed print that was printing used filament: ask how much (one field, prefilled with
+    // the inventory setting, 100% unless changed; Enter accepts, Skip keeps the prefill).
+    let failedPercent = o.failedPercent;
+    if (req.failure_reason && failedPercent === undefined) {
+      const using = unitsUsingFilamentOnFailure(allUnits, req.unit_ids);
+      if (using.length) failedPercent = await askFailedPercent(using, snapshot.inventory?.settings.failed_print_percent ?? 100);
+    }
     try {
-      const updated = await invoke<ShopSnapshot>(
-        "transition_units",
-        transitionArgs(req, { allowWithoutSlicer: o.allowWithoutSlicer, skipSlicer: o.markPrinting, layout: o.layout })
-      );
+      const args = transitionArgs(req, { allowWithoutSlicer: o.allowWithoutSlicer, skipSlicer: o.markPrinting, layout: o.layout });
+      if (failedPercent !== undefined) args.failed_percent = failedPercent;
+      const updated = await invoke<ShopSnapshot>("transition_units", args);
       setSnapshot(updated);
       setActiveUnitMenu(null);
       // Newest undoable event written for these units = this action's batch.
@@ -212,6 +226,8 @@ export default function App() {
           confirmLabel: "Mark Printing anyway",
           cancelLabel: "Leave in queue",
         });
+        // STOCK STRIP HOOK: this retry is the same print, so the strip is not shown again
+        // (`stockStripShows("slicer-retry")` is false).
         if (anyway) void runTransition(req, { confirmed: true, allowWithoutSlicer: true, layout: o.layout });
         else flashError("Nothing was moved to Printing.");
         return;
@@ -721,6 +737,8 @@ export default function App() {
           printers: snapshot.printers.length,
           parts: waitingParts.length,
           overstock: snapshot.overstock.length,
+          // Short + Out + Low comes with the stock warnings (a later phase): none in Phase 1.
+          filament: undefined,
           flow: flowToday,
           products: snapshot.products.length,
           ready: readyToShipOrders.length,
@@ -756,6 +774,7 @@ export default function App() {
     >
       <UpdateBanner />
       <ConfirmHost />
+      <FailedPercentHost />
       {pendingPrint && (
         <PrinterPickModal
           pending={pendingPrint}
@@ -792,6 +811,9 @@ export default function App() {
             onSend={({ unitIds, printerId, layout }) => {
               // Parts removed in the plate view leave this job only; they stay in Parts to Print.
               const req = { ...plateView.req, unit_ids: unitIds };
+              // STOCK STRIP HOOK: plate-view Print! shows the strip for these parts before
+              // sending (`stockStripShows("plate-print")`). It renders from here, not inside
+              // PlateView (the plate view's files belong to the 3D work).
               setPlateView(null);
               void runTransition(confirmedPickRequest(req, "print", printerId, snapshot.printers), { confirmed: true, layout });
             }}
@@ -906,6 +928,7 @@ export default function App() {
           />
         )}
 
+        {activeTab === "filament" && <FilamentView snapshot={snapshot} onSnapshotUpdated={setSnapshot} />}
         {activeTab === "overstock" && (
           <OverstockView overstock={snapshot.overstock} snapshot={snapshot} onSnapshotUpdated={setSnapshot} />
         )}

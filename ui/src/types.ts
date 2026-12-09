@@ -467,6 +467,75 @@ export interface ShopSnapshot {
   orders: Order[];
   overstock: OverstockItem[];
   flow_events: FlowEvent[];
+  /** Filament inventory (fp-core `inventory.rs`). Local only. Missing on older backends. */
+  inventory?: InventorySnapshot;
+}
+
+/** One physical roll (`filament_spools`). Grams are net filament. */
+export interface Spool {
+  id: string;
+  filament_id: string;
+  state: "sealed" | "open" | "finished";
+  /** Net grams when new. null = unknown (an opening balance). */
+  initial_grams: number | null;
+  remaining_grams: number;
+  tare_grams: number | null;
+  price_cents: number | null;
+  vendor: string | null;
+  note: string;
+  added_at: string;
+  opened_at: string | null;
+  finished_at: string | null;
+  /** Last weigh-in or hand count. null = never ("Not weighed yet"). */
+  verified_at: string | null;
+}
+
+/** Stock figures for one color, from its spools and the ledger. */
+export interface ColorStock {
+  filament_id: string;
+  /** False = Not tracked (no spool ever). */
+  has_spools: boolean;
+  on_hand_grams: number;
+  open_count: number;
+  sealed_count: number;
+  unverified: boolean;
+  last_verified_at: string | null;
+  /** Grams printed with no spool to draw from. */
+  shortfall_grams: number;
+  /** Grams printed after the open spool ran out while a sealed spool was on the shelf. */
+  awaiting_pick_grams: number;
+  /** Ask which sealed spool was opened. */
+  needs_spool_pick: boolean;
+  /** Grams the queue still needs (Queued, Staged, Printing; never sample or Test bench). */
+  needed_grams: number;
+  low_stock_grams: number | null;
+  spool_tare_grams: number | null;
+  spool_net_grams: number | null;
+}
+
+/** `shop_settings` key `inventory`. */
+export interface InventorySettings {
+  tracking_since: string;
+  default_low_stock_grams: number | null;
+  /** Prefill for the failed-print prompt (0..100). */
+  failed_print_percent: number;
+  margin_pct: number;
+  margin_min_grams: number;
+  few_copies_n: number;
+  usage_window_days: number;
+  safety_days: number;
+  lead_time_days: number | null;
+  vendor_lead_times: Record<string, number>;
+  include_on_hold_in_forecast: boolean;
+  print_notices_enabled: boolean;
+  muted_filament_ids: string[];
+  onboarding_done: boolean;
+}
+
+export interface InventorySnapshot {
+  settings: InventorySettings;
+  spools: Spool[];
+  colors: ColorStock[];
 }
 
 export interface TransitionRequest {

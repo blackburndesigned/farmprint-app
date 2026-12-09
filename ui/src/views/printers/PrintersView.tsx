@@ -1,4 +1,5 @@
 import { FilamentLibrarySheet } from "../../components/FilamentLibrarySheet";
+import { failedGramsText, parseFailedPercent, unitsUsingFilamentOnFailure } from "../../filamentStock";
 import { printerAccent, saveShopSettingsPatch, useShopSettings } from "../../settingsStore";
 import React, { useEffect, useMemo, useState } from "react";
 import { invoke } from "../../tauriInvoke";
@@ -100,8 +101,20 @@ export const PrintersView: React.FC<PrintersQueueCommonProps> = ({
     [localPrinters]
   );
 
+  // Filament: the failure modal asks how much the print used (prefilled; Enter saves), so
+  // App doesn't ask again. Only parts that were printing and have a weight use filament.
+  const failPrefill = snapshot.inventory?.settings.failed_print_percent ?? 100;
+  const [failurePercent, setFailurePercent] = useState<string>("");
+  const failureUsing = useMemo(
+    () => (failureModalTarget ? unitsUsingFilamentOnFailure(allUnits, failureModalTarget.unitIds) : []),
+    [failureModalTarget, allUnits]
+  );
+  useEffect(() => { setFailurePercent(String(failPrefill)); }, [failureModalTarget, failPrefill]);
+
   const handleConfirmFailure = () => {
     if (!failureModalTarget) return;
+    const pct = failureUsing.length ? parseFailedPercent(failurePercent, failPrefill) : undefined;
+    if (pct === null) return;
     onTransition({
       unit_ids: failureModalTarget.unitIds,
       to_state: "Queued",
@@ -111,7 +124,7 @@ export const PrintersView: React.FC<PrintersQueueCommonProps> = ({
       action_label: `Failed (${failureReason}): ${failureModalTarget.label}`,
       failure_reason: failureReason,
       failure_note: failureNote.trim() || `${failureReason} — queued for reprint`,
-    });
+    }, pct === undefined ? undefined : { failedPercent: pct });
     setFailureModalTarget(null);
     setFailureNote("");
   };
@@ -427,9 +440,26 @@ export const PrintersView: React.FC<PrintersQueueCommonProps> = ({
                 Optional Note (kept with Flow ledger)
                 <input type="text" placeholder="What went wrong?" value={failureNote} onChange={(e) => setFailureNote(e.target.value)} style={{ width: "100%", marginTop: 4, padding: "7px 10px", borderRadius: 8, background: "rgba(255,255,255,0.06)", border: "1px solid rgba(255,255,255,0.16)", color: "#fff" }} />
               </label>
+              {failureUsing.length > 0 && (
+                <label style={{ fontSize: 11.5, display: "flex", alignItems: "center", gap: 8 }}>
+                  Filament used before it failed
+                  <input
+                    type="text"
+                    inputMode="decimal"
+                    aria-label="Percent of the part's filament used"
+                    value={failurePercent}
+                    onChange={(e) => setFailurePercent(e.target.value)}
+                    onFocus={(e) => e.currentTarget.select()}
+                    onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); handleConfirmFailure(); } }}
+                    style={{ width: 64, padding: "6px 8px", borderRadius: 8, textAlign: "right", background: "rgba(255,255,255,0.06)", border: "1px solid rgba(255,255,255,0.16)", color: "#fff" }}
+                  />
+                  %
+                  <span style={{ color: "rgba(235,235,245,0.6)" }}>{failedGramsText(failureUsing, parseFailedPercent(failurePercent, failPrefill))}</span>
+                </label>
+              )}
               <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
                 <button type="button" className="fp-btn" onClick={() => setFailureModalTarget(null)}>Cancel</button>
-                <button type="button" className="fp-btn fp-btn-danger" onClick={handleConfirmFailure}>Failed — Reprint</button>
+                <button type="button" className="fp-btn fp-btn-danger" onClick={handleConfirmFailure} disabled={failureUsing.length > 0 && parseFailedPercent(failurePercent, failPrefill) === null}>Failed — Reprint</button>
               </div>
             </div>
           </div>
