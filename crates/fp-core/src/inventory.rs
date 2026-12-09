@@ -168,6 +168,11 @@ pub struct Spool {
     pub finished_at: Option<String>,
     /// Last weigh-in or hand count. None = never ("Not weighed yet").
     pub verified_at: Option<String>,
+    /// How `verified_at` was last set: "weighed", "counted" (a typed total) or "added" (the
+    /// grams typed when the spool was added). None when never verified. Read-only, filled in
+    /// by the snapshot from the ledger.
+    #[serde(default)]
+    pub verified_how: Option<String>,
 }
 
 /// One ledger row (`filament_ledger`).
@@ -218,6 +223,10 @@ pub struct ColorStock {
     /// Queue demand: grams of Queued, Staged and Printing units in this color (on-hold
     /// orders excluded unless the setting says so; sample and Test bench orders never).
     pub needed_grams: f64,
+    /// Grams printed (print and failed rows, not reversed) since the color was last weighed
+    /// or counted; since tracking started when never. Feeds the confidence margin.
+    #[serde(default)]
+    pub used_since_verified_grams: f64,
     pub low_stock_grams: Option<f64>,
     pub spool_tare_grams: Option<f64>,
     pub spool_net_grams: Option<f64>,
@@ -1314,7 +1323,37 @@ fn spool_from(r: &rusqlite::Row<'_>) -> rusqlite::Result<Spool> {
         opened_at: r.get(10)?,
         finished_at: r.get(11)?,
         verified_at: r.get(12)?,
+        verified_how: None,
     })
+}
+
+/// Per-color stock levels from the inspector: the low-stock level (blank = the shop default),
+/// the empty spool's weight and the usual roll size (blank = unknown). Never guessed.
+pub fn set_stock_levels(
+    conn: &Connection,
+    filament_id: &str,
+    low_stock_grams: Option<f64>,
+    spool_tare_grams: Option<f64>,
+    spool_net_grams: Option<f64>,
+) -> CoreResult<()> {
+    for v in [low_stock_grams, spool_tare_grams, spool_net_grams]
+        .into_iter()
+        .flatten()
+    {
+        if !v.is_finite() || v < 0.0 {
+            return Err(CoreError::Validation(
+                "Grams must be a number of zero or more.".into(),
+            ));
+        }
+    }
+    let n = conn.execute(
+        "UPDATE filaments SET low_stock_grams = ?1, spool_tare_grams = ?2, spool_net_grams = ?3 WHERE id = ?4",
+        params![low_stock_grams, spool_tare_grams, spool_net_grams, filament_id],
+    )?;
+    if n == 0 {
+        return Err(CoreError::Validation("That color no longer exists.".into()));
+    }
+    Ok(())
 }
 
 /// Grams needed by the queue per color: Queued, Staged and Printing units' part grams.
@@ -1342,7 +1381,7 @@ pub fn queued_demand(conn: &Connection, include_on_hold: bool) -> CoreResult<Has
 
 pub fn load_snapshot(conn: &Connection) -> CoreResult<InventorySnapshot> {
     let settings = get_settings(conn)?;
-    let spools: Vec<Spool> = {
+    let mut spools: Vec<Spool> = {
         let mut stmt = conn.prepare(&format!(
             "SELECT {SPOOL_COLS} FROM filament_spools ORDER BY filament_id, COALESCE(opened_at, added_at), rowid"
         ))?;
@@ -1351,6 +1390,31 @@ pub fn load_snapshot(conn: &Connection) -> CoreResult<InventorySnapshot> {
             .collect::<Result<Vec<_>, _>>()?;
         rows
     };
+    // How each spool was last verified: its newest weigh / correct / add row.
+    let how: HashMap<String, String> = {
+        let mut stmt = conn.prepare(
+            "SELECT spool_id, kind FROM filament_ledger
+             WHERE seq IN (SELECT MAX(seq) FROM filament_ledger
+                           WHERE spool_id <> '' AND kind IN ('weigh', 'correct', 'add')
+                           GROUP BY spool_id)",
+        )?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+            .collect::<Result<HashMap<_, _>, _>>()?;
+        rows
+    };
+    for sp in spools.iter_mut() {
+        if sp.verified_at.is_some() {
+            sp.verified_how = how.get(&sp.id).map(|k| {
+                match k.as_str() {
+                    KIND_WEIGH => "weighed",
+                    KIND_ADD => "added",
+                    _ => "counted",
+                }
+                .to_string()
+            });
+        }
+    }
     let demand = queued_demand(conn, settings.include_on_hold_in_forecast)?;
     let shortfalls: HashMap<String, (f64, f64)> = {
         let mut stmt = conn.prepare(
@@ -1384,17 +1448,26 @@ pub fn load_snapshot(conn: &Connection) -> CoreResult<InventorySnapshot> {
         let live: Vec<&&Spool> = mine.iter().filter(|s| s.state != SPOOL_FINISHED).collect();
         let (short, awaiting) = shortfalls.get(&fid).copied().unwrap_or((0.0, 0.0));
         let sealed_count = live.iter().filter(|s| s.state == SPOOL_SEALED).count() as i64;
+        let last_verified_at = live.iter().filter_map(|s| s.verified_at.clone()).max();
+        let used_since_verified_grams: f64 = conn.query_row(
+            "SELECT COALESCE(SUM(-grams_delta), 0) FROM filament_ledger
+             WHERE filament_id = ?1 AND reversed_at IS NULL AND kind IN ('print', 'failed')
+               AND (?2 IS NULL OR at > ?2)",
+            params![fid, last_verified_at],
+            |r| r.get(0),
+        )?;
         colors.push(ColorStock {
             has_spools: !mine.is_empty(),
             on_hand_grams: live.iter().map(|s| s.remaining_grams).sum(),
             open_count: live.iter().filter(|s| s.state == SPOOL_OPEN).count() as i64,
             sealed_count,
             unverified: live.iter().any(|s| s.verified_at.is_none()),
-            last_verified_at: live.iter().filter_map(|s| s.verified_at.clone()).max(),
+            last_verified_at,
             shortfall_grams: short,
             awaiting_pick_grams: awaiting,
             needs_spool_pick: awaiting > EPS && sealed_count > 0,
             needed_grams: demand.get(&fid).copied().unwrap_or(0.0),
+            used_since_verified_grams: used_since_verified_grams.max(0.0),
             low_stock_grams: low,
             spool_tare_grams: tare,
             spool_net_grams: net,
@@ -1541,6 +1614,23 @@ impl crate::ShopLedger {
 
     pub fn inventory_settings(&self) -> CoreResult<InventorySettings> {
         get_settings(&self.conn)
+    }
+
+    pub fn set_filament_stock_levels(
+        &mut self,
+        filament_id: &str,
+        low_stock_grams: Option<f64>,
+        spool_tare_grams: Option<f64>,
+        spool_net_grams: Option<f64>,
+    ) -> CoreResult<crate::ShopSnapshot> {
+        set_stock_levels(
+            &self.conn,
+            filament_id,
+            low_stock_grams,
+            spool_tare_grams,
+            spool_net_grams,
+        )?;
+        self.snapshot()
     }
 
     pub fn set_inventory_settings(
@@ -1709,6 +1799,81 @@ mod tests {
         assert!(!s.tracking_since.is_empty());
         assert_eq!(s.failed_print_percent, 100.0);
         consistent(&l);
+    }
+
+    #[test]
+    fn snapshot_says_how_each_spool_was_verified_and_what_printed_since() {
+        let mut l = ledger();
+        let sid = spools_of(&l, RED)[0].id.clone();
+        assert_eq!(
+            spools_of(&l, RED)[0].verified_how,
+            None,
+            "opening balance: never"
+        );
+        print(&mut l, &["unit-demo-1-base"]);
+        // Never verified: everything since tracking started counts.
+        assert!((color(&l, RED).used_since_verified_grams - BASE_G).abs() < 1e-9);
+        l.weigh_spool(&sid, 1000.0, Some(150.0), "Test").unwrap();
+        assert_eq!(
+            spools_of(&l, RED)[0].verified_how.as_deref(),
+            Some("weighed")
+        );
+        assert_eq!(color(&l, RED).used_since_verified_grams, 0.0);
+        // A weigh-in before the print: the print counts again.
+        l.conn
+            .execute(
+                "UPDATE filament_spools SET verified_at = '2000-01-01T00:00:00Z' WHERE id = ?1",
+                params![sid],
+            )
+            .unwrap();
+        assert!((color(&l, RED).used_since_verified_grams - BASE_G).abs() < 1e-9);
+        let added = add(&mut l, BLUE, 1000.0, true);
+        let blue = spools_of(&l, BLUE);
+        assert_eq!(
+            blue.iter()
+                .find(|s| s.id == added)
+                .unwrap()
+                .verified_how
+                .as_deref(),
+            Some("added")
+        );
+        {
+            let tx = l.conn.transaction().unwrap();
+            correct_color_total(&tx, RED, 500.0, "Test").unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(
+            spools_of(&l, RED)[0].verified_how.as_deref(),
+            Some("counted")
+        );
+        consistent(&l);
+    }
+
+    #[test]
+    fn stock_levels_are_saved_blank_stays_blank_and_bad_numbers_are_refused() {
+        let mut l = ledger();
+        l.set_filament_stock_levels(RED, Some(150.0), Some(240.0), None)
+            .unwrap();
+        let c = color(&l, RED);
+        assert_eq!(c.low_stock_grams, Some(150.0));
+        assert_eq!(c.spool_tare_grams, Some(240.0));
+        assert_eq!(c.spool_net_grams, None);
+        l.set_filament_stock_levels(RED, None, Some(240.0), None)
+            .unwrap();
+        assert_eq!(
+            color(&l, RED).low_stock_grams,
+            None,
+            "blank = the shop default"
+        );
+        assert!(l
+            .set_filament_stock_levels(RED, Some(-1.0), None, None)
+            .is_err());
+        assert!(l
+            .set_filament_stock_levels(RED, Some(f64::NAN), None, None)
+            .is_err());
+        assert!(l
+            .set_filament_stock_levels("no-such-color", None, None, None)
+            .is_err());
     }
 
     #[test]

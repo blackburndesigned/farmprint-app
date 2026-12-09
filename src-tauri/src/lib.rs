@@ -2325,6 +2325,29 @@ fn dispatch_invoke_inner(state: &AppState, cmd: &str, args: Value) -> Result<Val
                 .map_err(|e| e.to_string())?;
             serde_json::to_value(snap).map_err(|e| e.to_string())
         }
+        "set_filament_stock_levels" => {
+            let filament_id = args
+                .get("filament_id")
+                .or_else(|| args.get("filamentId"))
+                .and_then(|v| v.as_str())
+                .unwrap_or_default();
+            // Blank (null or absent) means unknown / the shop default; never a guess.
+            let grams = |snake: &str, camel: &str| {
+                args.get(snake)
+                    .or_else(|| args.get(camel))
+                    .and_then(|v| v.as_f64())
+            };
+            let mut ledger = state.ledger.lock().map_err(|e| e.to_string())?;
+            let snap = ledger
+                .set_filament_stock_levels(
+                    filament_id,
+                    grams("low_stock_grams", "lowStockGrams"),
+                    grams("spool_tare_grams", "spoolTareGrams"),
+                    grams("spool_net_grams", "spoolNetGrams"),
+                )
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(snap).map_err(|e| e.to_string())
+        }
         "filament_ledger" => {
             let filament_id = args
                 .get("filament_id")
@@ -3854,6 +3877,18 @@ mod inventory_command_tests {
             .unwrap()["grams_remaining"]
             .as_f64()
             .unwrap()
+    }
+
+    #[test]
+    fn stock_levels_command_keeps_blank_as_blank() {
+        let (state, dir) = state();
+        let snap = dispatch_invoke(&state, "set_filament_stock_levels", json!({ "filamentId": "fil-demo-red", "lowStockGrams": 150.0, "spoolTareGrams": null })).unwrap();
+        let red = snap["inventory"]["colors"].as_array().unwrap().iter().find(|c| c["filament_id"] == "fil-demo-red").unwrap().clone();
+        assert_eq!(red["low_stock_grams"].as_f64(), Some(150.0));
+        assert!(red["spool_tare_grams"].is_null());
+        assert!(red["spool_net_grams"].is_null());
+        assert!(dispatch_invoke(&state, "set_filament_stock_levels", json!({ "filamentId": "fil-demo-red", "lowStockGrams": -5.0 })).is_err());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
